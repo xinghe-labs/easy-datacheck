@@ -4,7 +4,7 @@
 
 离线分析本地数据的 Agent Skill：数据画像、只读 SQL 查询、流式抽样、多行错误堆栈聚类。要求 Python >= 3.9，运行和测试都只使用 Python 标准库，无第三方依赖。
 
-属于 [easy Agent Skills 生态](https://github.com/xinghe-labs/easy-skills)。Agent 使用说明见 [SKILL.md](SKILL.md)，完整参数与结果语义见 [COMMANDS.md](references/COMMANDS.md)。
+属于 [easy Agent Skills 生态](https://github.com/xinghe-labs/easy-skills-hub)。Agent 使用说明见 [SKILL.md](SKILL.md)，完整参数与结果语义见 [COMMANDS.md](references/COMMANDS.md)。
 
 ## 直接使用
 
@@ -28,6 +28,15 @@ python -B scripts/easy-datakit.py logs --help
 ```
 
 Linux/macOS 可将 `python` 换成 `python3`。脚本可从任意工作目录运行，数据路径相对于当前工作目录解析。
+
+也可选装全局 `easy-datakit` 命令（运行时仍无第三方依赖，上述直接调用方式不受影响）：
+
+```bash
+pip install --no-build-isolation -e .
+easy-datakit doctor --json
+# 或安装到隔离环境：
+pipx install .
+```
 
 ## 选择命令
 
@@ -65,4 +74,4 @@ python -B -m unittest discover -s tests -v
 node ../scripts/verify-ecosystem.mjs --skill .
 ```
 
-CI 覆盖 Windows、macOS、Ubuntu 以及 Python 3.9/3.11。测试无需网络、账号或数据库服务。本项目按独立技能目录分发，不作为 pip 包构建。许可证：[MIT](LICENSE)。
+CI 覆盖 Windows、macOS、Ubuntu 以及 Python 3.9/3.11。测试无需网络、账号或数据库服务。本项目按独立技能目录分发，可选的 pip/pipx 入口仅作便捷封装。许可证：[MIT](LICENSE)。

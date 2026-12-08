@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import argparse
 import csv
+import importlib.util
 import platform
 import sqlite3
 import sys
 
 from .common import DEFAULT_CELL, DEFAULT_CHARS, DataError, redact, render
+from .diff import diff_sources
 from .logs import analyze_logs
 from .profile import sqlite_profile, tabular_profile
 from .query import query
@@ -71,6 +73,8 @@ def parser_for_cli():
     query_parser.add_argument("--order-by", help="Comma-separated column:asc or column:desc")
     query_parser.add_argument("--max-load-rows", type=integer_between(1, 1000000), default=100000,
                               help="File import row safety cap; exceeding it fails without partial aggregates (default: 100000)")
+    query_parser.add_argument("--engine", choices=("auto", "sqlite", "duckdb"), default="auto",
+                              help="Execution engine (default: auto; .parquet needs duckdb)")
     output_flags(query_parser)
     sample_parser = sub.add_parser("sample", help="Stream head, tail, reservoir random or equal-strata samples")
     sample_parser.add_argument("path", help="Tabular file or SQLite database path")
@@ -80,6 +84,15 @@ def parser_for_cli():
     sample_parser.add_argument("--col", help="Stratum column for stratified sampling")
     sample_parser.add_argument("--table", help="SQLite table/view to sample")
     output_flags(sample_parser)
+    diff = sub.add_parser("diff", help="Compare two local datasets and summarize schema/value drift")
+    diff.add_argument("left", help="Left dataset path")
+    diff.add_argument("right", help="Right dataset path")
+    diff.add_argument("--table-left", help="SQLite table/view for left input")
+    diff.add_argument("--table-right", help="SQLite table/view for right input")
+    diff.add_argument("--key", help="Key column used to count added/removed/changed rows")
+    diff.add_argument("--max-scan-rows", type=integer_between(1, 10000000), default=100000,
+                      help="Maximum valid rows to scan per side (default: 100000)")
+    output_flags(diff)
     logs = sub.add_parser("logs", help="Group multiline Python/JS/Java/Go errors with default secret redaction")
     logs.add_argument("path", help="Local .log/.txt path, optionally .gz")
     logs.add_argument("--level", default="ERROR,FATAL", help="Comma-separated severities (default: ERROR,FATAL)")
@@ -131,7 +144,16 @@ def main(argv=None):
             parser.print_help()
             return 0
         if args.command == "doctor":
-            result = {"runtime": "python " + platform.python_version(), "platform": sys.platform}
+            try:
+                duckdb_available = importlib.util.find_spec("duckdb") is not None
+            except (ImportError, OSError, ValueError):
+                duckdb_available = False
+            result = {"runtime": "python " + platform.python_version(), "platform": sys.platform,
+                      "optional_accelerators": {"duckdb": {"available": duckdb_available}}}
+        elif args.command == "diff":
+            left = DataSource(args.left, getattr(args, "table_left", None))
+            right = DataSource(args.right, getattr(args, "table_right", None))
+            result = diff_sources(left, right, args)
         else:
             source = DataSource(args.path, getattr(args, "table", None))
             if args.command == "profile":

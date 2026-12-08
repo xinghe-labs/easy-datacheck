@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "easy-datakit"
 version = "0.1.0"
@@ -6,6 +10,13 @@ readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
 dependencies = []
+
+[project.scripts]
+easy-datakit = "scripts.lib.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["scripts*"]
 
 [tool.easy-datakit]
 entrypoint = "scripts/easy-datakit.py"

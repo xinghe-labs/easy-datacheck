@@ -1,11 +1,13 @@
+import io
 import json
 import subprocess
 import sys
 import unittest
-from pathlib import Path
+from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parent.parent
-CLI = ROOT / "scripts" / "easy-datakit.py"
+from support import CLI
+from lib.cli import main
 
 
 class TestCli(unittest.TestCase):
@@ -19,6 +21,37 @@ class TestCli(unittest.TestCase):
         payload = json.loads(doc_run.stdout)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["skill"], "easy-datakit")
+        self.assertEqual(payload["command"], "doctor")
+        self.assertTrue(payload["runtime"].startswith("python "))
+        self.assertEqual(payload["platform"], sys.platform)
+        self.assertFalse(payload["output_truncated"])
+        self.assertIsInstance(payload["optional_accelerators"]["duckdb"]["available"], bool)
+
+    def test_doctor_optional_accelerator_probe(self) -> None:
+        for spec, available in ((None, False), (object(), True)):
+            with self.subTest(available=available):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with patch("lib.cli.importlib.util.find_spec", return_value=spec) as find_spec, \
+                        redirect_stdout(stdout), redirect_stderr(stderr):
+                    code = main(["doctor", "--json"])
+                self.assertEqual(code, 0)
+                self.assertEqual(stderr.getvalue(), "")
+                find_spec.assert_called_once_with("duckdb")
+                payload = json.loads(stdout.getvalue())
+                self.assertEqual(payload["optional_accelerators"], {"duckdb": {"available": available}})
+
+    def test_doctor_handles_optional_accelerator_probe_errors(self) -> None:
+        for error in (ImportError("probe failed"), OSError("probe failed"), ValueError("duckdb.__spec__ is None")):
+            with self.subTest(error=type(error).__name__):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with patch("lib.cli.importlib.util.find_spec", side_effect=error), \
+                        redirect_stdout(stdout), redirect_stderr(stderr):
+                    code = main(["doctor", "--json"])
+                self.assertEqual(code, 0)
+                self.assertEqual(stderr.getvalue(), "")
+                payload = json.loads(stdout.getvalue())
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["optional_accelerators"], {"duckdb": {"available": False}})
 
 
 if __name__ == "__main__":

@@ -59,10 +59,15 @@ python -B "$SKILL_DIR/scripts/easy-datakit.py" profile app.sqlite --table reques
 python -B "$SKILL_DIR/scripts/easy-datakit.py" query sales.csv --sql "SELECT region, count(*) AS n FROM data GROUP BY region" --limit 20 --json
 python -B "$SKILL_DIR/scripts/easy-datakit.py" query sales.csv --where "region=East" --select region,amount --order-by amount:desc --limit 20 --json
 python -B "$SKILL_DIR/scripts/easy-datakit.py" sample sales.csv --mode random --n 20 --seed 42 --json
+python -B "$SKILL_DIR/scripts/easy-datakit.py" diff old.csv new.csv --key id --max-scan-rows 100000 --json
 python -B "$SKILL_DIR/scripts/easy-datakit.py" logs app.log.gz --level ERROR,FATAL --top 10 --max-chars 12000 --json
 ```
 
-Start with `profile` for unknown schema. Use `sample` to inspect representative rows, `query` for exact filtered answers, and `logs` for stack traces. Read [references/COMMANDS.md](references/COMMANDS.md) when selecting advanced flags or interpreting approximations and errors.
+Start with `profile` for unknown schema. Use `sample` to inspect rows, `query` for exact answers, `diff` to compare two datasets, and `logs` for stack traces. Load the relevant reference:
+
+- [references/COMMANDS.md](references/COMMANDS.md): common flags, formats, resource limits and troubleshooting.
+- [references/PROFILE_QUERY.md](references/PROFILE_QUERY.md): profile/query options, approximations and SQL safety.
+- [references/SAMPLE_LOGS.md](references/SAMPLE_LOGS.md): sampling semantics, log filters, redaction and stack clustering.
 
 All commands accept `--help`, `--json`, `--max-chars`, `--cell-chars` and `--limit`. JSON is also the default output. Check `ok` and the exit status before using results.
 

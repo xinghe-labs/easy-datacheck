@@ -76,7 +76,7 @@ class TestLimits(CliCase):
 
     def test_python39_syntax_and_no_external_imports(self):
         allowed = {"argparse", "codecs", "collections", "contextlib", "csv", "datetime", "gzip", "hashlib", "io", "json",
-                   "ipaddress", "lib", "math", "pathlib", "platform", "random", "re", "sqlite3", "sys", "tempfile", "time", "__future__"}
+                   "importlib", "ipaddress", "lib", "math", "pathlib", "platform", "random", "re", "sqlite3", "sys", "tempfile", "time", "__future__"}
         for path in (ROOT / "scripts").rglob("*.py"):
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 9))
             for node in ast.walk(tree):

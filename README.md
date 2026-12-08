@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 An offline Agent Skill for profiling local data, running read-only SQL, streaming samples, and grouping multiline error logs. Python >= 3.9; zero third-party runtime or test dependencies.
 
-Part of the [easy Agent Skills ecosystem](https://github.com/xinghe-labs/easy-skills). Agent instructions: [SKILL.md](SKILL.md). Full command reference: [COMMANDS.md](references/COMMANDS.md).
+Part of the [easy Agent Skills ecosystem](https://github.com/xinghe-labs/easy-skills-hub). Agent instructions: [SKILL.md](SKILL.md). Full command reference: [COMMANDS.md](references/COMMANDS.md).
 
 ## Run
 
@@ -21,18 +21,29 @@ python -B scripts/easy-datakit.py --help
 python -B scripts/easy-datakit.py doctor --json
 python -B scripts/easy-datakit.py profile sales.csv --json
 python -B scripts/easy-datakit.py query sales.csv --group-by region --agg count,sum:amount --json
+python -B scripts/easy-datakit.py diff old.csv new.csv --key id --json
 python -B scripts/easy-datakit.py sample sales.csv --mode random --n 20 --seed 42 --json
 python -B scripts/easy-datakit.py logs app.log.gz --level ERROR,FATAL --top 10 --json
 ```
 
 Use `python3` if your system does not expose `python`. Paths are resolved independently of the script location, so the skill can run from any working directory.
 
+Optionally, install a global `easy-datakit` command (the package still has zero runtime dependencies; direct script usage above is unchanged):
+
+```bash
+pip install --no-build-isolation -e .
+easy-datakit doctor --json
+# or install into an isolated environment:
+pipx install .
+```
+
 ## Commands
 
 | Command | What it returns |
 | --- | --- |
 | `profile <path>` | Column types, missing values, distinct counts, numeric statistics and frequent values; SQLite schema, PKs, indexes and optional table profile; log counts and time range |
-| `query <path>` | Read-only SELECT/WITH/EXPLAIN results from SQLite or an in-memory `data` table; parameterized convenience filters and aggregation |
+| `query <path>` | Read-only SELECT/WITH/EXPLAIN results from SQLite or an in-memory `data` table; parameterized convenience filters/aggregation; optional `--engine auto|sqlite|duckdb` (duckdb loaded only when needed) |
+| `diff <left> <right>` | Schema/row-count/type/null-rate drift between two datasets; optional `--key` row delta with redacted previews |
 | `sample <path>` | Streaming head, ring-buffer tail, seeded reservoir random, or equal-allocation stratified samples |
 | `logs <path>` | Severity breakdown and normalized Python/Node/Java/Go stack clusters, with secrets redacted by default |
 | `doctor` | Runtime health |
@@ -61,4 +72,4 @@ In an `easy` ecosystem checkout with the sibling verifier available:
 node ../scripts/verify-ecosystem.mjs --skill .
 ```
 
-CI runs the offline suite on Windows, macOS and Ubuntu with Python 3.9 and 3.11. No network, API credentials, database service or third-party Python packages are used by the tests. The source distribution is a standalone skill directory rather than a pip package. License: [MIT](LICENSE).
+CI runs the offline suite on Windows, macOS and Ubuntu with Python 3.9 and 3.11. No network, API credentials, database service or third-party Python packages are used by the tests. The source distribution is a standalone skill directory; the optional pip/pipx entrypoint is only a convenience wrapper. License: [MIT](LICENSE).

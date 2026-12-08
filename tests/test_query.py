@@ -1,10 +1,11 @@
 import sqlite3
 from contextlib import closing
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from support import CliCase
-from lib.query import execute_readonly
-from lib.source import readonly_database
+from lib.query import execute_readonly, query as run_query
+from lib.source import DataSource, readonly_database
 
 
 class TestQuery(CliCase):
@@ -144,3 +145,96 @@ class TestQuery(CliCase):
                 with self.assertRaises(DataError) as raised:
                     execute_readonly(connection, "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x) SELECT sum(n) FROM x", [], 1)
             self.assertEqual(raised.exception.code, "query_timeout")
+
+
+    def test_engine_sqlite_reports_engine_used(self):
+        result, _ = self.invoke('query', self.csv, '--engine', 'sqlite', '--agg', 'count')
+        self.assertEqual(result['engine_used'], 'sqlite')
+        self.assertEqual(result['rows'][0]['count'], 4)
+
+    def _run_main(self, *argv):
+        import io, json
+        from contextlib import redirect_stdout, redirect_stderr
+        from lib.cli import main
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(list(argv))
+        return code, json.loads(out.getvalue()), err.getvalue()
+
+    def test_engine_auto_csv_does_not_import_duckdb(self):
+        real_import = __import__('importlib').import_module
+        def guarded(name, package=None):
+            if name == 'duckdb':
+                raise AssertionError('duckdb should not be imported for auto csv')
+            return real_import(name, package) if package is None else real_import(name, package)
+        with patch('lib.query.importlib.import_module', side_effect=guarded):
+            code, result, _ = self._run_main('query', str(self.csv), '--agg', 'count')
+        self.assertEqual(code, 0)
+        self.assertNotIn('engine_used', result)
+
+    def test_engine_duckdb_missing_dependency(self):
+        real_import = __import__('importlib').import_module
+        def missing(name, package=None):
+            if name == 'duckdb':
+                raise ModuleNotFoundError('No module named duckdb')
+            return real_import(name, package)
+        with patch('lib.query.importlib.import_module', side_effect=missing):
+            code, result, _ = self._run_main('query', str(self.csv), '--engine', 'duckdb', '--agg', 'count')
+        self.assertEqual(code, 2)
+        self.assertEqual(result['error']['code'], 'optional_dependency_missing')
+
+    def test_parquet_auto_requires_duckdb_when_missing(self):
+        parquet = self.write('data.parquet', 'not-a-real-parquet')
+        real_import = __import__('importlib').import_module
+        def missing(name, package=None):
+            if name == 'duckdb':
+                raise ModuleNotFoundError('No module named duckdb')
+            return real_import(name, package)
+        with patch('lib.query.importlib.import_module', side_effect=missing):
+            code, result, _ = self._run_main('query', str(parquet), '--sql', 'SELECT 1')
+        self.assertEqual(code, 2)
+        self.assertEqual(result['error']['code'], 'optional_dependency_missing')
+
+    def test_engine_duckdb_available_mocked(self):
+        class FakeCursor:
+            description = [('n', None)]
+            def fetchall(self):
+                return [(4,)]
+        class FakeConn:
+            def execute(self, sql, params=None):
+                if 'LIMIT 0' in sql:
+                    return SimpleNamespace(description=[('id', None), ('team', None)])
+                return FakeCursor()
+            def close(self):
+                pass
+        fake = SimpleNamespace(connect=lambda path: FakeConn())
+        with patch('lib.query.importlib.import_module', return_value=fake) as imp:
+            code, result, _ = self._run_main('query', str(self.csv), '--engine', 'duckdb', '--sql', 'SELECT count(*) AS n FROM data')
+        self.assertEqual(code, 0)
+        imp.assert_called_with('duckdb')
+        self.assertEqual(result['engine_used'], 'duckdb')
+        self.assertEqual(result['rows'], [{'n': 4}])
+
+    def test_parquet_with_duckdb_mocked(self):
+        parquet = self.write('data.parquet', 'fake')
+        class FakeCursor:
+            description = [('x', None)]
+            def fetchall(self):
+                return [(1,)]
+        class FakeConn:
+            def __init__(self):
+                self.sqls = []
+            def execute(self, sql, params=None):
+                self.sqls.append(sql)
+                if 'LIMIT 0' in sql:
+                    return SimpleNamespace(description=[('x', None)])
+                return FakeCursor()
+            def close(self):
+                pass
+        conn = FakeConn()
+        fake = SimpleNamespace(connect=lambda path: conn)
+        with patch('lib.query.importlib.import_module', return_value=fake):
+            code, result, _ = self._run_main('query', str(parquet), '--engine', 'duckdb', '--sql', 'SELECT 1 AS x')
+        self.assertEqual(code, 0)
+        self.assertTrue(any('read_parquet' in s for s in conn.sqls))
+        self.assertEqual(result['engine_used'], 'duckdb')

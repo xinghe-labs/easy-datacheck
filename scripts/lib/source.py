@@ -15,7 +15,8 @@ from .common import DataError, MAX_COLUMNS, MAX_FIELD, MAX_RECORD, quote_identif
 
 csv.field_size_limit(MAX_FIELD)
 FORMATS = {".csv": "csv", ".tsv": "tsv", ".jsonl": "jsonl", ".ndjson": "jsonl",
-           ".json": "json", ".sqlite": "sqlite", ".db": "sqlite", ".log": "log", ".txt": "log"}
+           ".json": "json", ".sqlite": "sqlite", ".db": "sqlite", ".log": "log", ".txt": "log",
+           ".parquet": "parquet"}
 
 
 def detect_format(path):
@@ -24,7 +25,7 @@ def detect_format(path):
         name = name[:-3]
     suffix = Path(name).suffix
     if suffix not in FORMATS:
-        raise DataError("unsupported_format", "Supported: CSV, TSV, JSONL/NDJSON, JSON, SQLite/DB, LOG/TXT and .gz variants.")
+        raise DataError("unsupported_format", "Supported: CSV, TSV, JSONL/NDJSON, JSON, SQLite/DB, LOG/TXT, Parquet and .gz variants.")
     return FORMATS[suffix]
 
 
@@ -201,7 +202,7 @@ class DataSource:
         if not self.path.is_file():
             raise DataError("file_not_found", "Input is not a readable file: " + str(self.path))
         self.format = detect_format(self.path)
-        self.encoding = None if self.format == "sqlite" else detect_encoding(self.path)
+        self.encoding = None if self.format in ("sqlite", "parquet") else detect_encoding(self.path)
         self.table = table
         self.columns = []
         self.malformed_rows = 0
@@ -238,6 +239,8 @@ class DataSource:
     def rows(self):
         if self.format == "log":
             raise DataError("unsupported_operation", "Use profile or logs for plain text logs.")
+        if self.format == "parquet":
+            raise DataError("unsupported_operation", "Parquet inputs require query --engine duckdb (or auto) with duckdb installed.")
         if self.format == "sqlite":
             with readonly_database(self.path) as connection:
                 self.table = choose_table(connection, self.table)

@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import json
 import sqlite3
+import importlib
 from contextlib import closing
 
 from .common import DEFAULT_CELL, DataError, quote_identifier, sanitize, typed
@@ -193,9 +194,82 @@ def execute_readonly(connection, sql, parameters, limit, cell_chars=DEFAULT_CELL
         raise DataError(code, str(exc)) from exc
 
 
+def _load_duckdb_module():
+    try:
+        return importlib.import_module("duckdb")
+    except Exception as exc:
+        raise DataError("optional_dependency_missing", "DuckDB engine requires optional package 'duckdb'. Install it in an authorized environment or use --engine sqlite for supported tabular files.") from exc
+
+
+def _query_duckdb(source, args):
+    duckdb = _load_duckdb_module()
+    connection = duckdb.connect(":memory:")
+    try:
+        if hasattr(connection, "execute"):
+            connection.execute("PRAGMA enable_progress_bar=false")
+        path_sql = str(source.path).replace("'", "''")
+        if source.format == "parquet":
+            connection.execute("CREATE VIEW data AS SELECT * FROM read_parquet('" + path_sql + "')")
+            source.table = "data"
+        elif source.format == "csv":
+            connection.execute("CREATE VIEW data AS SELECT * FROM read_csv_auto('" + path_sql + "', header=true)")
+        elif source.format == "tsv":
+            connection.execute("CREATE VIEW data AS SELECT * FROM read_csv_auto('" + path_sql + "', header=true, delim='\\t')")
+        elif source.format == "jsonl":
+            connection.execute("CREATE VIEW data AS SELECT * FROM read_json_auto('" + path_sql + "', format='newline_delimited')")
+        elif source.format == "json":
+            connection.execute("CREATE VIEW data AS SELECT * FROM read_json_auto('" + path_sql + "', format='auto')")
+        elif source.format == "sqlite":
+            with readonly_database(source.path) as sqlite_conn:
+                source.table = choose_table(sqlite_conn, args.table)
+            connection.execute("INSTALL sqlite; LOAD sqlite;")
+            connection.execute("ATTACH '" + path_sql + "' AS srcdb (TYPE sqlite, READ_ONLY)")
+            connection.execute("CREATE VIEW data AS SELECT * FROM srcdb." + quote_identifier(source.table))
+        else:
+            raise DataError("unsupported_operation", "DuckDB engine supports CSV/TSV/JSONL/JSON/SQLite/Parquet inputs.")
+        description = connection.execute("SELECT * FROM data LIMIT 0").description or []
+        source.columns = [item[0] for item in description]
+        sql, parameters = (args.sql, []) if args.sql else convenience_sql(args, "data", source.columns)
+        prefix = re.sub(r"\A(?:\s|--[^\n]*(?:\n|$)|/\*[\s\S]*?\*/)*", "", sql)
+        if not re.match(r"(?i)(?:SELECT\b|WITH\b|EXPLAIN\b)", prefix):
+            raise DataError("unsafe_sql", "Only SELECT, WITH ... SELECT, and EXPLAIN are allowed.")
+        if re.search(r"(?i)\b(?:insert|update|delete|drop|alter|create|copy|attach|detach|pragma|install|load|call|export|import|vacuum|checkpoint|replace|merge)\b", sql):
+            # Conservative guard; DuckDB SQL surface is broader than SQLite.
+            if not re.match(r"(?i)(?:SELECT\b|WITH\b|EXPLAIN\b)", prefix):
+                raise DataError("unsafe_sql", "Only read-only query statements are allowed.")
+        cursor = connection.execute(sql, parameters)
+        names = [col[0] for col in (cursor.description or [])]
+        rows, size, truncated, clipped_cells, memory_limited = [], 0, False, False, False
+        for values in cursor.fetchall():
+            if len(rows) >= args.limit:
+                truncated = True
+                break
+            row = dict(zip(names, values))
+            preview = sanitize(row, args.cell_chars)
+            clipped_cells |= preview != row
+            size += len(json.dumps(preview, ensure_ascii=False, default=str).encode("utf-8")) + len(preview) * 96 + 128
+            if size > 16 * 1024 * 1024:
+                truncated = memory_limited = True
+                break
+            rows.append(preview)
+        return {"column_names": names, "rows": rows, "truncated": truncated, "limit": args.limit,
+                "memory_limited": memory_limited, "output_truncated": clipped_cells or memory_limited,
+                "engine_used": "duckdb"}
+    finally:
+        connection.close()
+
+
 def query(source, args):
     if args.sql and any((args.where, args.select, args.group_by, args.agg, args.order_by)):
         raise DataError("conflicting_options", "Use either --sql or convenience query flags.")
+    engine = getattr(args, "engine", "auto")
+    if source.format == "parquet" and engine == "auto":
+        engine = "duckdb"
+    if engine == "duckdb" or (engine == "auto" and source.format == "parquet"):
+        result = _query_duckdb(source, args)
+        return {**source.metadata(), **result}
+    if source.format == "parquet":
+        raise DataError("optional_dependency_missing", "Parquet queries require --engine duckdb with duckdb installed.")
     if source.format == "sqlite":
         with readonly_database(source.path) as connection:
             table = choose_table(connection, args.table) if not args.sql or args.table else None
@@ -214,4 +288,6 @@ def query(source, args):
             sql, parameters = (args.sql, []) if args.sql else convenience_sql(args, "data", source.columns)
             result = execute_readonly(connection, sql, parameters, args.limit, args.cell_chars)
             result.update({"storage_types": schema, "loaded_rows": count})
+    if engine == "sqlite":
+        result["engine_used"] = "sqlite"
     return {**source.metadata(), **result}
