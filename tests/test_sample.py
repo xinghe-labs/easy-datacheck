@@ -1,0 +1,64 @@
+from collections import Counter
+from types import SimpleNamespace
+
+from support import CliCase
+from lib.sample import sample
+
+
+class TestSample(CliCase):
+    def setUp(self):
+        super().setUp()
+        self.csv = self.write("rows.csv", "id,team\n" + "".join(str(n) + "," + ("A" if n < 90 else "B") + "\n" for n in range(100)))
+
+    def test_head_and_tail(self):
+        for mode, expected in (("head", ["0", "1", "2"]), ("tail", ["97", "98", "99"])):
+            result, _ = self.invoke("sample", self.csv, "--mode", mode, "--n", "3")
+            self.assertEqual([row["id"] for row in result["rows"]], expected)
+            self.assertEqual(result["scanned_rows"], 3 if mode == "head" else 100)
+
+    def test_head_does_not_request_next_record(self):
+        class StreamingSource:
+            columns = ["id"]
+
+            def rows(self):
+                yield {"id": 1}
+                yield {"id": 2}
+                raise AssertionError("head consumed record n+1")
+
+            def metadata(self):
+                return {}
+
+        result = sample(StreamingSource(), SimpleNamespace(mode="head", n=2, seed=42, col=None, cell_chars=200))
+        self.assertEqual(result["rows"], [{"id": 1}, {"id": 2}])
+
+    def test_random_is_deterministic_reservoir(self):
+        first, _ = self.invoke("sample", self.csv, "--mode", "random", "--n", "10", "--seed", "42")
+        repeat, _ = self.invoke("sample", self.csv, "--mode", "random", "--n", "10", "--seed", "42")
+        other, _ = self.invoke("sample", self.csv, "--mode", "random", "--n", "10", "--seed", "43")
+        self.assertEqual(first["rows"], repeat["rows"])
+        self.assertNotEqual(first["rows"], other["rows"])
+        self.assertEqual(len({row["id"] for row in first["rows"]}), 10)
+        self.assertEqual(first["scanned_rows"], 100)
+        self.assertTrue(first["scan_complete"])
+
+    def test_stratified_equal_allocation_is_total_n_and_deterministic(self):
+        flags = ("sample", self.csv, "--mode", "stratified", "--col", "team", "--n", "10", "--seed", "42")
+        first, _ = self.invoke(*flags)
+        repeat, _ = self.invoke(*flags)
+        self.assertEqual(Counter(row["team"] for row in first["rows"]), {"A": 5, "B": 5})
+        self.assertEqual(first["rows"], repeat["rows"])
+        self.assertEqual(first["strata_count"], 2)
+
+    def test_stratified_requires_valid_column(self):
+        for flags in ((), ("--col", "missing")):
+            self.invoke("sample", self.csv, "--mode", "stratified", *flags, ok=False)
+
+    def test_short_empty_gzip_and_sqlite_samples(self):
+        for mode in ("head", "tail", "random", "stratified"):
+            path = self.write("short.tsv", "id\tteam\n1\tA\n2\tB\n")
+            result, _ = self.invoke("sample", self.gz(path), "--mode", mode, "--n", "10", "--col", "team")
+            self.assertEqual(len(result["rows"]), 2)
+            result, _ = self.invoke("sample", self.write("empty.csv", "id,team\n"), "--mode", mode, "--col", "team")
+            self.assertEqual(result["rows"], [])
+        result, _ = self.invoke("sample", self.database(), "--table", "users", "--mode", "tail", "--n", "1")
+        self.assertEqual(result["rows"][0]["id"], 3)

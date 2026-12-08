@@ -1,0 +1,169 @@
+"""Shared limits, value conversion, redaction, and bounded output."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import math
+import re
+
+MAX_RECORD = 4 * 1024 * 1024
+MAX_FIELD = 1024 * 1024
+MAX_COLUMNS = 256
+DEFAULT_CHARS = 20000
+DEFAULT_CELL = 200
+SECRET_NAME = re.compile(r"(?i)(?:api[-_]?key|(?:access|secret)[-_]?key|password|passwd|pwd|.*token|.*secret|authorization)")
+
+
+class DataError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def redact(text):
+    text = str(text)
+    text = re.sub(r"(?i)\bBearer\s+[^\s,;\"'<>]+", "Bearer [REDACTED]", text)
+    text = re.sub(r"(?i)(\bauthorization\s*[:=]\s*)Basic\s+[^\s,;\"'<>]+", r"\1[REDACTED]", text)
+    text = re.sub(r"(?i)(https?://)[^\s/@:]+:[^\s/@]+@", r"\1[REDACTED]@", text)
+    text = re.sub(
+        r"(?i)([\"']?(?:api[-_]?key|access[-_]?key|secret[-_]?key|password|passwd|pwd|"
+        r"(?:access[-_]?|refresh[-_]?|auth[-_]?)?token|secret|authorization)[\"']?\s*[:=]\s*)"
+        r"(?:\"[^\"]*\"|'[^']*'|[^\s,;&}]+)",
+        r"\1[REDACTED]", text,
+    )
+    return re.sub(r"\b(?:sk-[A-Za-z0-9_-]{12,}|AKIA[A-Z0-9]{16}|gh[pousr]_[A-Za-z0-9]{16,})\b",
+                  "[REDACTED]", text)
+
+
+def clipped(value, limit=DEFAULT_CELL):
+    text = str(value)
+    return text if len(text) <= limit else text[:max(0, limit - 1)] + "…"
+
+
+def timestamp(value):
+    if not isinstance(value, str):
+        return None
+    match = re.search(r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?", value)
+    if not match:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(match.group().replace(",", ".").replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+    except ValueError:
+        return None
+
+
+def typed(value):
+    if value is None:
+        return "null", None
+    if isinstance(value, bool):
+        return "bool", value
+    if isinstance(value, (dict, list)):
+        return "string", json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    if isinstance(value, bytes):
+        return "string", value.hex()
+    if isinstance(value, (int, float)):
+        try:
+            if not math.isfinite(value):
+                return "null", None
+        except OverflowError:
+            return "string", str(value)
+        return ("int" if isinstance(value, int) else "float"), value
+    text = str(value).strip()
+    if text.lower() in ("", "null", "none", "n/a", "nan"):
+        return "null", None
+    if text.lower() in ("true", "false"):
+        return "bool", text.lower() == "true"
+    if re.fullmatch(r"[+-]?\d+", text) and len(text) < 310:
+        number = int(text)
+        try:
+            if math.isfinite(number):
+                return "int", number
+        except OverflowError:
+            pass
+    if re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", text):
+        number = float(text)
+        if math.isfinite(number):
+            return "float", number
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?", text) and timestamp(text):
+        return "datetime", value
+    return "string", value
+
+
+def quote_identifier(name):
+    if not isinstance(name, str) or not name or "\0" in name:
+        raise DataError("invalid_identifier", "Column/table names must be nonempty and contain no NUL.")
+    return '"' + name.replace('"', '""') + '"'
+
+
+def sanitize(value, cell_chars, secrets=True):
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            key_text = str(key)
+            safe_key = clipped(redact(key_text) if secrets else key_text, cell_chars)
+            base, suffix = safe_key, 2
+            while safe_key in result:
+                safe_key = clipped(base, max(1, cell_chars - len(str(suffix)) - 1)) + "_" + str(suffix)
+                suffix += 1
+            if secrets and SECRET_NAME.fullmatch(key_text):
+                result[safe_key] = "[REDACTED]" if item is not None else None
+            else:
+                result[safe_key] = sanitize(item, cell_chars, secrets)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [sanitize(item, cell_chars, secrets) for item in value]
+    if isinstance(value, bytes):
+        return clipped(value.hex(), cell_chars)
+    if isinstance(value, str):
+        return clipped(redact(value) if secrets else value, cell_chars)
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def render(payload, max_chars, cell_chars=DEFAULT_CELL, secrets=True):
+    """Return valid JSON including its newline within the character budget."""
+    result = sanitize(payload, cell_chars, secrets)
+    result["output_truncated"] = bool(payload.get("output_truncated")) or result != payload
+
+    def encode():
+        if isinstance(result.get("rows"), list):
+            result["rows_returned"] = len(result["rows"])
+        if isinstance(result.get("groups"), list):
+            result["groups_returned"] = len(result["groups"])
+        return json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
+
+    encoded = encode()
+    while len(encoded) > max_chars:
+        result["output_truncated"] = True
+        candidates = []
+
+        def visit(obj):
+            if isinstance(obj, dict):
+                for key, item in obj.items():
+                    if isinstance(item, (dict, list)) and item:
+                        candidates.append((len(json.dumps(item, ensure_ascii=False)), obj, key))
+                    if isinstance(item, (dict, list)):
+                        visit(item)
+            elif isinstance(obj, list):
+                for item in obj:
+                    if isinstance(item, (dict, list)):
+                        visit(item)
+
+        visit(result)
+        if candidates:
+            _, parent, key = max(candidates, key=lambda item: item[0])
+            container = parent[key]
+            keep = len(container) // 2
+            parent[key] = container[:keep] if isinstance(container, list) else dict(list(container.items())[:keep])
+        else:
+            result = {"ok": bool(payload.get("ok")), "command": payload.get("command"),
+                      "output_truncated": True, "message": "Output exceeded --max-chars; increase the budget."}
+            if not payload.get("ok"):
+                result["error"] = {"code": payload.get("error", {}).get("code", "error")}
+            return json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n"
+        encoded = encode()
+    return encoded

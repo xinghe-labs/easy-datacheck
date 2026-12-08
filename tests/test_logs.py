@@ -1,0 +1,132 @@
+from support import CliCase
+from lib.common import redact
+from lib.logs import canonical
+
+
+class TestLogs(CliCase):
+    def test_fractional_timestamps_sort_and_filter_chronologically(self):
+        path = self.write("fractional.log", "2026-01-01T00:00:00Z ERROR request 1\n2026-01-01T00:00:00.1Z ERROR request 2\n")
+        result, _ = self.invoke("logs", path)
+        self.assertEqual(result["time_range"], {"first": "2026-01-01T00:00:00Z", "last": "2026-01-01T00:00:00.100000Z"})
+        self.assertEqual(result["groups"][0]["count"], 2)
+        result, _ = self.invoke("logs", path, "--since", "2026-01-01T00:00:00Z", "--until", "2026-01-01T00:00:00.1Z")
+        self.assertEqual(result["matched_events"], 2)
+
+    def test_chained_python_exceptions_stay_together(self):
+        text = ('Traceback (most recent call last):\n  File "a.py", line 1, in main\nValueError: first\n\n'
+                'During handling of the above exception, another exception occurred:\n\n'
+                'Traceback (most recent call last):\n  File "b.py", line 2, in main\nRuntimeError: second\n')
+        result, _ = self.invoke("logs", self.write("chain.log", text), "--cell-chars", "4096")
+        self.assertEqual(result["event_count"], 1)
+        self.assertEqual(result["groups"][0]["sample"].count("Traceback"), 2)
+
+    def test_python_multiline_stacks_cluster_ids_lines_and_timestamps(self):
+        text = "2026-01-01T00:00:00Z INFO service ready\n"
+        for second, identifier, line in ((1, 123, 10), (2, 456, 90)):
+            text += (f"2026-01-01T00:00:0{second}Z ERROR request {identifier} failed\n"
+                     "Traceback (most recent call last):\n"
+                     f'  File "app.py", line {line}, in handle\n'
+                     '    raise ValueError("bad")\n'
+                     f"ValueError: user {identifier} not found\n")
+        result, _ = self.invoke("logs", self.write("python.log", text), "--cell-chars", "4096")
+        self.assertEqual(result["severity_counts"], {"INFO": 1, "ERROR": 2})
+        self.assertEqual(result["event_count"], 3)
+        self.assertEqual(len(result["groups"]), 1)
+        group = result["groups"][0]
+        self.assertEqual(group["count"], 2)
+        self.assertEqual(group["first_seen"], "2026-01-01T00:00:01Z")
+        self.assertEqual(group["last_seen"], "2026-01-01T00:00:02Z")
+        self.assertIn('File "app.py"', group["sample"])
+        self.assertIn("ValueError", group["sample"])
+
+    def test_node_stacks_cluster(self):
+        text = ""
+        for identifier, line in ((123, 4), (456, 20)):
+            text += f"Error: request {identifier} failed at 10.0.0.{line}\n    at handle (/app/index.js:{line}:12)\n    at main (/app/main.js:2:1)\n"
+        result, _ = self.invoke("logs", self.write("node.log", text), "--cell-chars", "4096")
+        self.assertEqual(result["matched_events"], 2)
+        self.assertEqual(len(result["groups"]), 1)
+        self.assertEqual(result["groups"][0]["count"], 2)
+        self.assertIn("at handle", result["groups"][0]["sample"])
+
+    def test_java_stacks_and_caused_by_cluster(self):
+        text = ""
+        for second, line in ((1, 12), (2, 99)):
+            text += (f"2026-01-01 00:00:0{second} ERROR request failed\n"
+                     "java.lang.RuntimeException: request 12 failed\n"
+                     f"\tat app.Main.main(Main.java:{line})\n"
+                     "Caused by: java.io.IOException: refused at 127.0.0.1\n"
+                     "\tat app.Client.open(Client.java:8)\n")
+        result, _ = self.invoke("logs", self.write("java.log", text), "--cell-chars", "4096")
+        self.assertEqual(len(result["groups"]), 1)
+        self.assertEqual(result["groups"][0]["count"], 2)
+        self.assertIn("Caused by:", result["groups"][0]["sample"])
+
+    def test_go_stacks_and_fatal_severity(self):
+        text = ("panic: failed request 123\n\n"
+                "goroutine 1 [running]:\nmain.main()\n\t/app/main.go:12 +0x45\n"
+                "2026-01-01T00:00:03Z FATAL worker stopped\n")
+        result, _ = self.invoke("logs", self.write("go.log", text), "--cell-chars", "4096")
+        self.assertEqual(result["severity_counts"], {"ERROR": 1, "FATAL": 1})
+        self.assertEqual(result["matched_events"], 2)
+        self.assertTrue(any("main.go" in group["sample"] for group in result["groups"]))
+
+    def test_signature_normalizes_dynamic_tokens(self):
+        first = "2026-01-01T01:02:03Z id=123 peer=10.0.0.1 addr=0xabcdef uuid=12345678-1234-1234-1234-123456789abc file.js:10:12"
+        second = "2026-12-31T21:22:23Z id=999 peer=192.168.1.100 addr=0x123456 uuid=abcdefab-abcd-abcd-abcd-abcdefabcdef file.js:99:98"
+        self.assertEqual(canonical(first), canonical(second))
+        self.assertEqual(canonical("peer [::1]"), canonical("peer [2001:db8::abcd]"))
+
+    def test_secret_redaction_default_explicit_and_opt_out(self):
+        secrets = ("super-secret", "raw-token", "my-api-key", "url-password", "querysecret", "jsonsecret")
+        text = ('2026-01-01T00:00:00Z ERROR auth Bearer raw-token password=super-secret api_key=my-api-key '
+                'url=https://user:url-password@example.test/x?token=querysecret '
+                '{"password":"jsonsecret"}\n')
+        path = self.write("secrets.log", text)
+        for flags in ((), ("--redact",)):
+            result, run = self.invoke("logs", path, *flags, "--cell-chars", "4096")
+            for secret in secrets:
+                self.assertNotIn(secret, run.stdout)
+                self.assertNotIn(secret, run.stderr)
+            self.assertIn("[REDACTED]", run.stdout)
+            self.assertTrue(result["redacted"])
+        result, run = self.invoke("logs", path, "--no-redact", "--cell-chars", "4096")
+        for secret in secrets:
+            self.assertIn(secret, run.stdout)
+        self.assertFalse(result["redacted"])
+
+    def test_level_regex_and_inclusive_time_filters(self):
+        path = self.write("filters.txt", "2026-01-01T00:00:01Z WARN slow\n2026-01-01T00:00:02Z ERROR network timeout\n2026-01-01T00:00:03Z ERROR disk full\n")
+        result, _ = self.invoke("logs", path, "--level", "WARNING,ERROR", "--grep", "timeout", "--since", "2026-01-01T00:00:02Z", "--until", "2026-01-01T00:00:02Z")
+        self.assertEqual(result["matched_events"], 1)
+        self.assertIn("network timeout", result["groups"][0]["sample"])
+        self.assertEqual(result["severity_counts"], {"WARN": 1, "ERROR": 2})
+
+    def test_profile_logs_time_counts_gzip_and_scan_cap(self):
+        path = self.write("profile.log", "2026-01-01T00:00:02+02:00 INFO first\n2026-01-01T00:00:01Z ERROR last\n  detail\n")
+        result, _ = self.invoke("profile", self.gz(path))
+        self.assertEqual(result["line_count"], 3)
+        self.assertEqual(result["time_range"], {"first": "2025-12-31T22:00:02Z", "last": "2026-01-01T00:00:01Z"})
+        result, _ = self.invoke("logs", path, "--max-scan-rows", "2")
+        self.assertEqual(result["scanned_lines"], 2)
+        self.assertTrue(result["truncated"])
+        self.assertIsNone(result["line_count"])
+
+    def test_invalid_log_filters_are_structured(self):
+        path = self.write("x.log", "ERROR test\n")
+        for flags, code in ((("--grep", "["), "invalid_regex"), (("--since", "yesterday"), "invalid_time"),
+                            (("--level", "NONSENSE"), "invalid_level"),
+                            (("--since", "2026-02-01", "--until", "2026-01-01"), "invalid_time")):
+            result, _ = self.invoke("logs", path, *flags, ok=False)
+            self.assertEqual(result["error"]["code"], code)
+
+    def test_error_sample_is_trimmed_and_top_limit_is_respected(self):
+        path = self.write("long.log", "ERROR first\n" + "  stack line\n" * 2000 + "ERROR second\n")
+        result, run = self.invoke("logs", path, "--top", "1", "--cell-chars", "100", "--max-chars", "1200")
+        self.assertLessEqual(len(run.stdout), 1200)
+        self.assertLessEqual(len(result.get("groups", [])), 1)
+        self.assertTrue(result["output_truncated"])
+
+    def test_redact_header_and_key_spellings(self):
+        for value in ('Authorization: Bearer abcdef', 'Authorization: Basic abcdef', 'api-key="secret value"', "password='a b c'", "token=abc&next=2", "sk-abcdefghijklmnop"):
+            self.assertIn("[REDACTED]", redact(value))
