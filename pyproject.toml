@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "easy-datakit"
+version = "0.1.0"
+description = "Zero-dependency profiler, SQL/filter query runner, sampler, and error-log stack triager for CSV, TSV, JSONL, SQLite, and large logs."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/xinghe-labs/easy-datakit"
+Repository = "https://github.com/xinghe-labs/easy-datakit"
