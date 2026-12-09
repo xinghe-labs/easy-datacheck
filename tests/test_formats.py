@@ -1,7 +1,48 @@
+import codecs
+import datetime
+import decimal
 import json
 import io
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from support import CliCase
+
+
+class FakeCursor:
+    def __init__(self, description, batches):
+        self.description = description
+        self._batches = list(batches)
+
+    def fetchmany(self, size):
+        return self._batches.pop(0) if self._batches else []
+
+
+class FakeConnection:
+    def __init__(self, description, batches):
+        self.description = description
+        self.batches = batches
+        self.statements = []
+        self.closed = False
+
+    def execute(self, sql, parameters=None):
+        self.statements.append(sql)
+        return FakeCursor(self.description, [list(self.batches)])
+
+    def close(self):
+        self.closed = True
+
+
+class FakeDuckDB:
+    def __init__(self, description, batches):
+        self.description = description
+        self.batches = batches
+        self.connections = []
+
+    def connect(self, path):
+        connection = FakeConnection(self.description, self.batches)
+        self.connections.append(connection)
+        return connection
 
 
 class TestFormats(CliCase):
@@ -100,3 +141,119 @@ class TestFormats(CliCase):
         self.assertEqual(result["table_profile"]["row_count"], 3)
         result, _ = self.invoke("query", self.gz(database), "--sql", "SELECT count(*) n FROM users")
         self.assertEqual(result["rows"], [{"n": 3}])
+
+    def test_utf16_bom_csv_tsv_and_gzip(self):
+        for name, content in (("u16.csv", "id,name\n1,中文\n2,other\n"),
+                              ("u16.tsv", "id\tname\n1\t中文\n2\tother\n")):
+            path = self.write(name, codecs.BOM_UTF16_LE + content.encode("utf-16-le"))
+            for input_path in (path, self.gz(path)):
+                with self.subTest(path=input_path.name):
+                    result, run = self.invoke("profile", input_path)
+                    self.assertEqual(result["encoding"], "utf-16")
+                    self.assertEqual(result["column_names"], ["id", "name"])
+                    self.assertEqual(result["row_count"], 2)
+                    self.assertIn("中文", run.stdout)
+                    self.assertEqual(result["columns"][0]["numeric"]["mean"], 1.5)
+
+    def test_utf16_big_endian_bom(self):
+        path = self.write("u16be.csv", codecs.BOM_UTF16_BE + "id,name\n1,中文\n".encode("utf-16-be"))
+        result, _ = self.invoke("profile", path)
+        self.assertEqual(result["encoding"], "utf-16")
+        self.assertEqual(result["row_count"], 1)
+        self.assertEqual(result["column_names"], ["id", "name"])
+
+    def test_truncated_or_invalid_utf16_is_structured(self):
+        payloads = (("truncated.csv", codecs.BOM_UTF16_LE + "id\n1\n".encode("utf-16-le") + b"\x00"),
+                    ("surrogate.csv", codecs.BOM_UTF16_LE + b"\x00\xd8"))
+        for name, payload in payloads:
+            with self.subTest(name=name):
+                result, _ = self.invoke("profile", self.write(name, payload), ok=False)
+                self.assertEqual(result["error"]["code"], "encoding_error")
+
+    def test_csv_does_not_import_duckdb(self):
+        from lib.source import DataSource
+        real_import = __import__("importlib").import_module
+
+        def guarded(name, package=None):
+            if name == "duckdb":
+                raise AssertionError("duckdb must only be imported for parquet inputs")
+            return real_import(name, package)
+
+        path = self.write("plain.csv", "id\n1\n")
+        with patch("lib.source.importlib.import_module", side_effect=guarded):
+            self.assertEqual(list(DataSource(path).rows()), [{"id": "1"}])
+
+    def test_parquet_rows_streaming_with_mocked_duckdb(self):
+        from lib.source import DataSource
+        path = self.write("data.parquet", "fake")
+        description = [("id", "BIGINT"), ("day", "DATE"), ("amount", "DECIMAL(10,2)")]
+        batches = [(1, datetime.date(2024, 1, 2), decimal.Decimal("1.50")),
+                   (2, datetime.datetime(2024, 1, 3, 4, 5, 6), decimal.Decimal("2.25"))]
+        fake = FakeDuckDB(description, batches)
+        with patch("lib.source.importlib.import_module", return_value=fake):
+            source = DataSource(path)
+            rows = list(source.rows())
+        self.assertEqual(rows, [{"id": 1, "day": "2024-01-02", "amount": "1.50"},
+                                {"id": 2, "day": "2024-01-03T04:05:06", "amount": "2.25"}])
+        self.assertEqual(source.columns, ["id", "day", "amount"])
+        self.assertTrue(fake.connections[0].closed)
+        self.assertTrue(any("read_parquet" in sql for sql in fake.connections[0].statements))
+
+    def test_parquet_rows_falls_back_to_fetchall(self):
+        from lib.source import DataSource
+        path = self.write("fallback.parquet", "fake")
+
+        class FetchAllCursor:
+            description = [("value", None)]
+
+            def fetchall(self):
+                return [(None,), (1,)]
+
+        class Connection:
+            def execute(self, sql, parameters=None):
+                return FetchAllCursor()
+
+            def close(self):
+                pass
+
+        fake = SimpleNamespace(connect=lambda path: Connection())
+        with patch("lib.source.importlib.import_module", return_value=fake):
+            self.assertEqual(list(DataSource(path).rows()), [{"value": None}, {"value": 1}])
+
+    def test_parquet_missing_duckdb_is_optional_dependency(self):
+        from lib.common import DataError
+        from lib.source import DataSource
+        path = self.write("missing.parquet", "fake")
+
+        def missing(name, package=None):
+            raise ModuleNotFoundError("No module named 'duckdb'")
+
+        with patch("lib.source.importlib.import_module", side_effect=missing):
+            with self.assertRaises(DataError) as error:
+                list(DataSource(path).rows())
+        self.assertEqual(error.exception.code, "optional_dependency_missing")
+
+    def test_parquet_profile_sample_and_diff_with_mocked_duckdb(self):
+        from lib.diff import diff_sources
+        from lib.profile import tabular_profile
+        from lib.sample import sample
+        from lib.source import DataSource
+
+        description = [("id", None), ("name", None)]
+        batches = [(1, "a"), (2, "b"), (3, "a")]
+        left = self.write("left.parquet", "fake")
+        right = self.write("right.parquet", "fake")
+
+        with patch("lib.source.importlib.import_module", return_value=FakeDuckDB(description, batches)):
+            profiled = tabular_profile(DataSource(left), 100, 5)
+            sampled = sample(DataSource(left), SimpleNamespace(mode="head", n=2, seed=42, col=None, cell_chars=200))
+            diffed = diff_sources(DataSource(left), DataSource(right),
+                                  SimpleNamespace(table_left=None, table_right=None, key="id",
+                                                  max_scan_rows=100, limit=10, cell_chars=200))
+
+        self.assertEqual(profiled["row_count"], 3)
+        self.assertEqual(profiled["column_names"], ["id", "name"])
+        self.assertEqual(sampled["rows"], [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}])
+        self.assertEqual(diffed["left_rows"], 3)
+        self.assertEqual(diffed["right_rows"], 3)
+        self.assertEqual(diffed["rows_changed_count"], 0)

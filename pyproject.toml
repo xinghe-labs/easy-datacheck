@@ -3,7 +3,7 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "easy-datakit"
+name = "easy-datacheck"
 version = "0.1.0"
 description = "Offline stdlib-only data profiling, read-only SQLite queries, streaming samples, and multiline log triage."
 readme = "README.md"
@@ -12,16 +12,18 @@ requires-python = ">=3.9"
 dependencies = []
 
 [project.scripts]
-easy-datakit = "scripts.lib.cli:main"
+easy-datacheck = "easy_datacheck.cli:main"
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["scripts*"]
+[tool.setuptools]
+packages = ["easy_datacheck"]
 
-[tool.easy-datakit]
-entrypoint = "scripts/easy-datakit.py"
+[tool.setuptools.package-dir]
+easy_datacheck = "scripts/lib"
+
+[tool.easy-datacheck]
+entrypoint = "scripts/easy-datacheck.py"
 distribution = "standalone-agent-skill"
 
 [project.urls]
-Homepage = "https://github.com/xinghe-labs/easy-datakit"
-Repository = "https://github.com/xinghe-labs/easy-datakit"
+Homepage = "https://github.com/xinghe-labs/easy-datacheck"
+Repository = "https://github.com/xinghe-labs/easy-datacheck"

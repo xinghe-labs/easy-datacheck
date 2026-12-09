@@ -11,7 +11,24 @@ MAX_FIELD = 1024 * 1024
 MAX_COLUMNS = 256
 DEFAULT_CHARS = 20000
 DEFAULT_CELL = 200
-SECRET_NAME = re.compile(r"(?i)(?:api[-_]?key|(?:access|secret)[-_]?key|password|passwd|pwd|.*token|.*secret|authorization)")
+SECRET_NAME = re.compile(
+    r"(?i)(?:.*[-_])?(?:api[-_]?key|(?:access|secret|private|signing|auth)[-_]?key|password|passwd|pwd|token|secret|authorization)"
+)
+NON_SECRET_TOKEN = re.compile(
+    r"(?i)(?:input|output|prompt|completion|total|max|min|avg|num|count|page|next|prev|word|subword|bpe|lexical)[-_]?token"
+)
+MONTH_NAMES = {name: number for number, name in enumerate(
+    ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"), 1)}
+TIMESTAMP_RE = re.compile(
+    r"\b(?P<iso>\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?)"
+    r"|\b(?P<slash>\d{4}/\d{2}/\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)"
+    r"|\b(?P<clf>\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2} [+-]\d{4})"
+)
+CLF_RE = re.compile(r"(\d{2})/([A-Za-z]{3})/(\d{4}):(\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2})")
+
+
+def is_secret_name(name):
+    return bool(SECRET_NAME.fullmatch(name) and not NON_SECRET_TOKEN.fullmatch(name))
 
 
 class DataError(Exception):
@@ -43,15 +60,33 @@ def clipped(value, limit=DEFAULT_CELL):
 def timestamp(value):
     if not isinstance(value, str):
         return None
-    match = re.search(r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?", value)
+    match = TIMESTAMP_RE.search(value)
     if not match:
         return None
+    text = match.group()
     try:
-        parsed = dt.datetime.fromisoformat(match.group().replace(",", ".").replace("Z", "+00:00"))
+        if match.lastgroup == "clf":
+            day, month, year, hour, minute, second, sign, offset_hour, offset_minute = CLF_RE.fullmatch(text).groups()
+            month_number = MONTH_NAMES.get(month.capitalize())
+            if month_number is None:
+                return None
+            offset = dt.timedelta(hours=int(offset_hour), minutes=int(offset_minute))
+            parsed = dt.datetime(int(year), month_number, int(day), int(hour), int(minute), int(second),
+                                 tzinfo=dt.timezone(-offset if sign == "-" else offset))
+        else:
+            if "/" in text:
+                date_part, clock = text.split(" ", 1)
+                text = date_part.replace("/", "-") + " " + clock
+            text = text.replace(",", ".")
+            if text.endswith("Z"):
+                text = text[:-1] + "+00:00"
+            elif re.search(r"[+-]\d{4}$", text):
+                text = text[:-5] + text[-5:-2] + ":" + text[-2:]
+            parsed = dt.datetime.fromisoformat(text)
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=dt.timezone.utc)
         return parsed.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
-    except ValueError:
+    except (ValueError, AttributeError):
         return None
 
 
@@ -108,7 +143,7 @@ def sanitize(value, cell_chars, secrets=True):
             while safe_key in result:
                 safe_key = clipped(base, max(1, cell_chars - len(str(suffix)) - 1)) + "_" + str(suffix)
                 suffix += 1
-            if secrets and SECRET_NAME.fullmatch(key_text):
+            if secrets and is_secret_name(key_text):
                 result[safe_key] = "[REDACTED]" if item is not None else None
             else:
                 result[safe_key] = sanitize(item, cell_chars, secrets)

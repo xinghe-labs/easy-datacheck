@@ -50,7 +50,7 @@ def output_flags(parser, root=False):
 
 
 def parser_for_cli():
-    parser = Parser(prog="easy-datakit", description="Offline, read-only data profiling, SQLite queries, streaming samples and log triage. Python >= 3.9; stdlib only.")
+    parser = Parser(prog="easy-datacheck", description="Offline, read-only data profiling, SQLite queries, streaming samples and log triage. Python >= 3.9; stdlib only.")
     output_flags(parser, root=True)
     sub = parser.add_subparsers(dest="command")
     doctor = sub.add_parser("doctor", help="Check Python runtime health")
@@ -66,10 +66,10 @@ def parser_for_cli():
     query_parser.add_argument("path", help="Tabular file or SQLite database path")
     query_parser.add_argument("--sql", help="SELECT, WITH ... SELECT or EXPLAIN QUERY PLAN")
     query_parser.add_argument("--table", help="SQLite table/view; file inputs always use data")
-    query_parser.add_argument("--where", action="append", help="Column=value; repeat to AND filters; also !=, >, >=, <, <=")
+    query_parser.add_argument("--where", action="append", help="Column=value; repeat to AND filters; also !=, >, >=, <, <=, ~ (contains), !~ (excludes)")
     query_parser.add_argument("--select", help="Comma-separated column names")
     query_parser.add_argument("--group-by", help="Comma-separated grouping columns")
-    query_parser.add_argument("--agg", help="count,sum:col,avg:col,min:col,max:col")
+    query_parser.add_argument("--agg", help="count,sum:col,avg:col,min:col,max:col,count:col,count_distinct:col")
     query_parser.add_argument("--order-by", help="Comma-separated column:asc or column:desc")
     query_parser.add_argument("--max-load-rows", type=integer_between(1, 1000000), default=100000,
                               help="File import row safety cap; exceeding it fails without partial aggregates (default: 100000)")
@@ -95,6 +95,8 @@ def parser_for_cli():
     output_flags(diff)
     logs = sub.add_parser("logs", help="Group multiline Python/JS/Java/Go errors with default secret redaction")
     logs.add_argument("path", help="Local .log/.txt path, optionally .gz")
+    logs.add_argument("--also", action="append", default=[],
+                      help="Additional .log/.txt(.gz) shard path to scan together")
     logs.add_argument("--level", default="ERROR,FATAL", help="Comma-separated severities (default: ERROR,FATAL)")
     logs.add_argument("--grep", help="Python regular expression searched within each event")
     logs.add_argument("--since", help="Inclusive ISO date/datetime; timezone-less values mean UTC")
@@ -169,11 +171,11 @@ def main(argv=None):
                 result = sample(source, args)
             else:
                 result = analyze_logs(source, args)
-        payload = {"ok": True, "skill": "easy-datakit", "command": args.command, **result}
+        payload = {"ok": True, "skill": "easy-datacheck", "command": args.command, **result}
     except (DataError, OSError, UnicodeError, sqlite3.Error, csv.Error, ValueError, RecursionError, OverflowError, EOFError) as exc:
         code = 2
         error_code = exc.code if isinstance(exc, DataError) else "encoding_error" if isinstance(exc, UnicodeError) else "input_error"
-        payload = {"ok": False, "skill": "easy-datakit", "command": getattr(args, "command", None),
+        payload = {"ok": False, "skill": "easy-datacheck", "command": getattr(args, "command", None),
                    "error": {"code": error_code, "message": redact(str(exc))}}
         sys.stderr.write(redact(error_code + ": " + str(exc))[:1000] + "\n")
     except KeyboardInterrupt:

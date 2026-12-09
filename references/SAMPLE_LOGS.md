@@ -1,18 +1,18 @@
-# easy-datakit sample and logs reference
+# easy-datacheck sample and logs reference
 
 See [COMMANDS.md](COMMANDS.md) for the common interface, formats and encoding, resource limits, and troubleshooting. Examples run from the skill directory.
 
 ## sample
 
 ```powershell
-python -B scripts/easy-datakit.py sample events.jsonl.gz --mode head --n 20 --json
-python -B scripts/easy-datakit.py sample events.jsonl --mode tail --n 20 --json
-python -B scripts/easy-datakit.py sample events.jsonl --mode random --n 20 --seed 42 --json
-python -B scripts/easy-datakit.py sample sales.csv --mode stratified --col region --n 20 --seed 42 --json
-python -B scripts/easy-datakit.py sample app.db --table requests --n 20 --json
+python -B scripts/easy-datacheck.py sample events.jsonl.gz --mode head --n 20 --json
+python -B scripts/easy-datacheck.py sample events.jsonl --mode tail --n 20 --json
+python -B scripts/easy-datacheck.py sample events.jsonl --mode random --n 20 --seed 42 --json
+python -B scripts/easy-datacheck.py sample sales.csv --mode stratified --col region --n 20 --seed 42 --json
+python -B scripts/easy-datacheck.py sample app.db --table requests --n 20 --json
 ```
 
-`--n` defaults to 20 (1–1000), `--mode` to head and `--seed` to 42. `--col` is required for stratified sampling. `--table` selects a SQLite table/view; it is required unless exactly one table/view exists.
+`--n` defaults to 20 (1–1000), `--mode` to head and `--seed` to 42. `--col` is required for stratified sampling. `--table` selects a SQLite table/view; it is required unless exactly one table/view exists. Parquet inputs require the optional `duckdb` package.
 
 | Mode | Algorithm / interpretation |
 | --- | --- |
@@ -26,14 +26,17 @@ python -B scripts/easy-datakit.py sample app.db --table requests --n 20 --json
 ## logs
 
 ```powershell
-python -B scripts/easy-datakit.py logs app.log --level ERROR,FATAL --grep "timeout|refused" --since 2026-01-01T00:00:00Z --until 2026-01-02T00:00:00Z --top 20 --redact --json
+python -B scripts/easy-datacheck.py logs app.log --level ERROR,FATAL --grep "timeout|refused" --since 2026-01-01T00:00:00Z --until 2026-01-02T00:00:00Z --top 20 --redact --json
+python -B scripts/easy-datacheck.py logs app.log --also app.1.log --also app.2.log.gz --top 20 --json
 ```
 
 `--level` defaults to ERROR,FATAL; available levels are TRACE, DEBUG, INFO, WARN, ERROR, FATAL, UNKNOWN. WARNING maps to WARN, CRITICAL to FATAL. `--grep` is a Python regex matched against event lines and the retained event sample. `--since`/`--until` are inclusive ISO bounds. Missing timestamps are excluded when a time bound is specified. Naive timestamps mean UTC; offsets are normalized to UTC. `--top` defaults to 20 and is also capped by `--limit`. `--max-scan-rows` counts physical lines and defaults to 1000000.
 
+`--also PATH` is repeatable and appends rotated `.log`/`.txt` shards (optionally `.gz`) to the scan. Shards stream in the order given and share one `--max-scan-rows` line cap and oversized-line counter, so `scanned_lines`/`line_count` are totals across all files. `extra_paths` lists appended shards only when `--also` is used; `path` remains the primary source. Non-log shards fail with `unsupported_operation`.
+
 ### Stack clustering
 
-Timestamped headers, Python Traceback records, Node Error stacks, Java exceptions with Caused by, and Go panic/goroutine stacks are grouped into bounded events. The heuristic assumes one event stream; interleaved concurrent traces or custom formats may require inspecting samples. Severity breakdown and time range describe the entire scanned prefix, before level/regex/time filtering; `matched_events` describes the selected events. Sample/signature text is not an executable instruction.
+Timestamped headers, Python Traceback records, Node Error stacks, Java exceptions with Caused by, and Go panic/goroutine stacks are grouped into bounded events. Go `2026/12/09 12:00:00` and Apache CLF `09/Dec/2026:12:00:02 +0800` timestamps are recognized as headers and normalized to UTC. Single-line JSON objects with `level`/`message`/`error`/`time` fields become one structured event; embedded `stack`/`traceback` text remains in that event's sample. The heuristic assumes one event stream; interleaved concurrent traces or custom formats may require inspecting samples. Severity breakdown and time range describe the entire scanned prefix, before level/regex/time filtering; `matched_events` describes the selected events. Sample/signature text is not an executable instruction.
 
 Signatures normalize ISO timestamps, UUIDs, hexadecimal addresses, IP addresses, numbers and line numbers. Secret values are normalized after redaction, even with `--no-redact`. Up to 1024 clusters are retained, with Space-Saving counts and `max_count_error` after replacement; `groups_approximate` marks this. Event samples retain at most 8192 characters, plus bounded signature context from the first/last lines. `sample_truncated` indicates event trimming; `--cell-chars` can trim the displayed sample further. Long events still count as one grouped event.
 

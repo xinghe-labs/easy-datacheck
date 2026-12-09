@@ -5,12 +5,14 @@ import re
 import json
 import sqlite3
 import importlib
-from contextlib import closing
+import threading
+from contextlib import ExitStack, closing
 
 from .common import DEFAULT_CELL, DataError, quote_identifier, sanitize, typed
-from .source import choose_table, deadline, readonly_database
+from .source import choose_table, deadline, readonly_database, sqlite_snapshot_path
 
 LOAD_BYTES = 64 * 1024 * 1024
+DUCKDB_TIMEOUT = 5.0
 
 
 def storage(value):
@@ -96,19 +98,28 @@ def convenience_sql(args, table, columns):
                 continue
             function, sep, name = aggregate.partition(":")
             function = function.lower()
-            if not sep or function not in ("sum", "avg", "min", "max", "count"):
-                raise DataError("invalid_aggregate", "Use count,sum:col,avg:col,min:col,max:col (or count:col).")
+            if not sep or function not in ("sum", "avg", "min", "max", "count", "count_distinct"):
+                raise DataError("invalid_aggregate", "Use count,sum:col,avg:col,min:col,max:col,count:col or count_distinct:col.")
             alias = function + "_" + name
-            expressions.append(function.upper() + "(" + identifier(name) + ") AS " + quote_identifier(alias))
+            if function == "count_distinct":
+                expressions.append("COUNT(DISTINCT " + identifier(name) + ") AS " + quote_identifier(alias))
+            else:
+                expressions.append(function.upper() + "(" + identifier(name) + ") AS " + quote_identifier(alias))
             aliases.add(alias)
     sql = "SELECT " + (",".join(expressions) if expressions else "*") + " FROM " + quote_identifier(table)
     parameters, conditions = [], []
     for condition in args.where or []:
-        match = re.fullmatch(r"(.+?)(>=|<=|!=|=|>|<)(.*)", condition)
+        match = re.fullmatch(r"(.+?)(>=|<=|!=|!~|=|>|<|~)(.*)", condition)
         if not match:
-            raise DataError("invalid_filter", "Use --where column=value (also !=, >, >=, <, <=); repeat to AND filters.")
+            raise DataError("invalid_filter", "Use --where column=value (also !=, >, >=, <, <=, ~, !~); repeat to AND filters.")
         name, operator, value = match.groups()
         column = identifier(name.strip())
+        if operator in ("~", "!~"):
+            escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            conditions.append("LOWER(CAST(" + column + " AS TEXT)) " +
+                              ("NOT LIKE" if operator == "!~" else "LIKE") + " ? ESCAPE '\\'")
+            parameters.append("%" + escaped.lower() + "%")
+            continue
         _, converted = storage(value)
         if converted is None:
             if operator not in ("=", "!="):
@@ -201,62 +212,143 @@ def _load_duckdb_module():
         raise DataError("optional_dependency_missing", "DuckDB engine requires optional package 'duckdb'. Install it in an authorized environment or use --engine sqlite for supported tabular files.") from exc
 
 
+def _strip_sql_literals_and_comments(sql):
+    """Replace comments and quoted literals/identifiers with spaces for safe keyword scanning."""
+    pattern = re.compile(
+        r"--[^\n]*(?:\n|$)"
+        r"|/\*[\s\S]*?\*/"
+        r"|'(?:''|[^'])*'"
+        r'|"(?:""|[^"])*"'
+    )
+    return pattern.sub(" ", sql)
+
+
+def _validate_duckdb_sql(sql):
+    if len(sql) > 65536:
+        raise DataError("resource_limit", "SQL exceeds 65536 characters.")
+    skeleton = _strip_sql_literals_and_comments(sql).strip()
+    if not re.match(r"(?i)(?:SELECT\b|WITH\b|EXPLAIN\b)", skeleton):
+        raise DataError("unsafe_sql", "Only SELECT, WITH ... SELECT, and EXPLAIN are allowed.")
+    body = skeleton[:-1].rstrip() if skeleton.endswith(";") else skeleton
+    if ";" in body:
+        raise DataError("unsafe_sql", "Multiple SQL statements are not allowed.")
+    forbidden_kw = re.search(
+        r"(?i)\b(?:insert|update|delete|drop|alter|create|copy|attach|detach|pragma|install|load|"
+        r"call|export|import|vacuum|checkpoint|replace|merge|set|reset|use|begin|commit|rollback|"
+        r"truncate|grant|revoke)\b",
+        body,
+    )
+    if forbidden_kw:
+        raise DataError("unsafe_sql", "Only read-only query statements are allowed.")
+    forbidden_fn = re.search(
+        r"(?i)\b(?:read_[a-z0-9_]+|parquet_scan|sqlite_scan|sqlite_attach|glob|"
+        r"duckdb_secrets|duckdb_extensions|getenv)\s*\(",
+        body,
+    )
+    if forbidden_fn:
+        raise DataError("unsafe_sql", "Direct file/extension access functions are not allowed; query the data view.")
+
+
+def _duckdb_iter_rows(cursor, batch_size):
+    if hasattr(cursor, "fetchmany"):
+        while True:
+            batch = cursor.fetchmany(batch_size)
+            if not batch:
+                return
+            for row in batch:
+                yield row
+    else:
+        for row in cursor.fetchall():
+            yield row
+
+
 def _query_duckdb(source, args):
+    if source.format in ("csv", "tsv", "jsonl", "json") and source.encoding not in (None, "utf-8", "utf-8-sig"):
+        raise DataError("encoding_error", "DuckDB " + source.format.upper() + " reader requires UTF-8; use --engine sqlite for " + str(source.encoding) + " files.")
     duckdb = _load_duckdb_module()
-    connection = duckdb.connect(":memory:")
-    try:
-        if hasattr(connection, "execute"):
-            connection.execute("PRAGMA enable_progress_bar=false")
+    with ExitStack() as stack:
+        # The extracted .sqlite.gz snapshot must outlive view creation, execution
+        # and row iteration; DuckDB closes before the snapshot directory is removed.
+        sqlite_path = stack.enter_context(sqlite_snapshot_path(source.path)) if source.format == "sqlite" else None
+        connection = stack.enter_context(closing(duckdb.connect(":memory:")))
         path_sql = str(source.path).replace("'", "''")
-        if source.format == "parquet":
-            connection.execute("CREATE VIEW data AS SELECT * FROM read_parquet('" + path_sql + "')")
-            source.table = "data"
-        elif source.format == "csv":
-            connection.execute("CREATE VIEW data AS SELECT * FROM read_csv_auto('" + path_sql + "', header=true)")
-        elif source.format == "tsv":
-            connection.execute("CREATE VIEW data AS SELECT * FROM read_csv_auto('" + path_sql + "', header=true, delim='\\t')")
-        elif source.format == "jsonl":
-            connection.execute("CREATE VIEW data AS SELECT * FROM read_json_auto('" + path_sql + "', format='newline_delimited')")
-        elif source.format == "json":
-            connection.execute("CREATE VIEW data AS SELECT * FROM read_json_auto('" + path_sql + "', format='auto')")
-        elif source.format == "sqlite":
-            with readonly_database(source.path) as sqlite_conn:
+        if source.format == "sqlite":
+            with readonly_database(sqlite_path) as sqlite_conn:
                 source.table = choose_table(sqlite_conn, args.table)
-            connection.execute("INSTALL sqlite; LOAD sqlite;")
-            connection.execute("ATTACH '" + path_sql + "' AS srcdb (TYPE sqlite, READ_ONLY)")
-            connection.execute("CREATE VIEW data AS SELECT * FROM srcdb." + quote_identifier(source.table))
-        else:
-            raise DataError("unsupported_operation", "DuckDB engine supports CSV/TSV/JSONL/JSON/SQLite/Parquet inputs.")
-        description = connection.execute("SELECT * FROM data LIMIT 0").description or []
+        try:
+            if hasattr(connection, "execute"):
+                connection.execute("PRAGMA enable_progress_bar=false")
+            if source.format == "parquet":
+                connection.execute("CREATE VIEW data AS SELECT * FROM read_parquet('" + path_sql + "')")
+                source.table = "data"
+            elif source.format == "csv":
+                connection.execute("CREATE VIEW data AS SELECT * FROM read_csv_auto('" + path_sql + "', header=true)")
+            elif source.format == "tsv":
+                connection.execute("CREATE VIEW data AS SELECT * FROM read_csv_auto('" + path_sql + "', header=true, delim='\\t')")
+            elif source.format == "jsonl":
+                connection.execute("CREATE VIEW data AS SELECT * FROM read_json_auto('" + path_sql + "', format='newline_delimited')")
+            elif source.format == "json":
+                connection.execute("CREATE VIEW data AS SELECT * FROM read_json_auto('" + path_sql + "', format='auto')")
+            elif source.format == "sqlite":
+                try:
+                    connection.execute("LOAD sqlite;")
+                except Exception as exc:
+                    raise DataError("optional_dependency_missing", "DuckDB sqlite extension is not installed locally; use --engine sqlite for offline SQLite queries.") from exc
+                attach_sql = str(sqlite_path).replace("'", "''")
+                connection.execute("ATTACH '" + attach_sql + "' AS srcdb (TYPE sqlite, READ_ONLY)")
+                connection.execute("CREATE VIEW data AS SELECT * FROM srcdb." + quote_identifier(source.table))
+            else:
+                raise DataError("unsupported_operation", "DuckDB engine supports CSV/TSV/JSONL/JSON/SQLite/Parquet inputs.")
+            description = connection.execute("SELECT * FROM data LIMIT 0").description or []
+        except DataError:
+            raise
+        except Exception as exc:
+            raise DataError("sql_error", str(exc)) from exc
         source.columns = [item[0] for item in description]
         sql, parameters = (args.sql, []) if args.sql else convenience_sql(args, "data", source.columns)
-        prefix = re.sub(r"\A(?:\s|--[^\n]*(?:\n|$)|/\*[\s\S]*?\*/)*", "", sql)
-        if not re.match(r"(?i)(?:SELECT\b|WITH\b|EXPLAIN\b)", prefix):
-            raise DataError("unsafe_sql", "Only SELECT, WITH ... SELECT, and EXPLAIN are allowed.")
-        if re.search(r"(?i)\b(?:insert|update|delete|drop|alter|create|copy|attach|detach|pragma|install|load|call|export|import|vacuum|checkpoint|replace|merge)\b", sql):
-            # Conservative guard; DuckDB SQL surface is broader than SQLite.
-            if not re.match(r"(?i)(?:SELECT\b|WITH\b|EXPLAIN\b)", prefix):
-                raise DataError("unsafe_sql", "Only read-only query statements are allowed.")
-        cursor = connection.execute(sql, parameters)
-        names = [col[0] for col in (cursor.description or [])]
-        rows, size, truncated, clipped_cells, memory_limited = [], 0, False, False, False
-        for values in cursor.fetchall():
-            if len(rows) >= args.limit:
-                truncated = True
-                break
-            row = dict(zip(names, values))
-            preview = sanitize(row, args.cell_chars)
-            clipped_cells |= preview != row
-            size += len(json.dumps(preview, ensure_ascii=False, default=str).encode("utf-8")) + len(preview) * 96 + 128
-            if size > 16 * 1024 * 1024:
-                truncated = memory_limited = True
-                break
-            rows.append(preview)
-        return {"column_names": names, "rows": rows, "truncated": truncated, "limit": args.limit,
-                "memory_limited": memory_limited, "output_truncated": clipped_cells or memory_limited,
-                "engine_used": "duckdb"}
-    finally:
-        connection.close()
+        _validate_duckdb_sql(sql)
+        timed_out = []
+
+        def interrupt():
+            timed_out.append(True)
+            if hasattr(connection, "interrupt"):
+                try:
+                    connection.interrupt()
+                except Exception:
+                    pass
+
+        timer = threading.Timer(DUCKDB_TIMEOUT, interrupt)
+        timer.daemon = True
+        timer.start()
+        try:
+            cursor = connection.execute(sql, parameters)
+            names = [col[0] for col in (cursor.description or [])]
+            rows, size, truncated, clipped_cells, memory_limited = [], 0, False, False, False
+            for values in _duckdb_iter_rows(cursor, min(args.limit + 1, 256)):
+                if len(rows) >= args.limit:
+                    truncated = True
+                    break
+                row = dict(zip(names, values))
+                preview = sanitize(row, args.cell_chars)
+                clipped_cells |= preview != row
+                size += len(json.dumps(preview, ensure_ascii=False, default=str).encode("utf-8")) + len(preview) * 96 + 128
+                if size > 16 * 1024 * 1024:
+                    truncated = memory_limited = True
+                    break
+                rows.append(preview)
+            if timed_out:
+                raise DataError("query_timeout", "DuckDB query exceeded the 5-second limit.")
+            return {"column_names": names, "rows": rows, "truncated": truncated, "limit": args.limit,
+                    "memory_limited": memory_limited, "output_truncated": clipped_cells or memory_limited,
+                    "engine_used": "duckdb"}
+        except DataError:
+            raise
+        except Exception as exc:
+            if timed_out:
+                raise DataError("query_timeout", "DuckDB query exceeded the 5-second limit.") from exc
+            raise DataError("sql_error", str(exc)) from exc
+        finally:
+            timer.cancel()
 
 
 def query(source, args):

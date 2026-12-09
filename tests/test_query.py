@@ -1,9 +1,13 @@
+import re
 import sqlite3
+import time
 from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from support import CliCase
+from lib.common import DataError
 from lib.query import execute_readonly, query as run_query
 from lib.source import DataSource, readonly_database
 
@@ -33,6 +37,29 @@ class TestQuery(CliCase):
             {"team": "A", "count": 2, "sum_amount": 30, "avg_amount": 15, "min_amount": 10, "max_amount": 20},
             {"team": "B", "count": 2, "sum_amount": 30, "avg_amount": 30, "min_amount": 30, "max_amount": 30},
         ])
+
+    def test_count_distinct_aggregate_and_alias_order(self):
+        result, _ = self.invoke("query", self.csv, "--group-by", "team", "--agg", "count,count_distinct:amount", "--order-by", "count_distinct_amount:desc")
+        self.assertEqual(result["rows"], [
+            {"team": "A", "count": 2, "count_distinct_amount": 2},
+            {"team": "B", "count": 2, "count_distinct_amount": 1},
+        ])
+        result, _ = self.invoke("query", self.csv, "--agg", "bad:id", ok=False)
+        self.assertEqual(result["error"]["code"], "invalid_aggregate")
+        self.assertIn("count_distinct:col", result["error"]["message"])
+
+    def test_convenience_contains_and_excludes_escape_like_wildcards(self):
+        path = self.write("search.csv", "id,text\n1,Alpha%One\n2,alpha_two\n3,Beta%One\n4,gamma\n5,alphaXone\n6,alphaXtwo\n")
+        result, _ = self.invoke("query", path, "--where", "text~alpha%one", "--select", "id")
+        self.assertEqual(result["rows"], [{"id": 1}])
+        result, _ = self.invoke("query", path, "--where", "text~alpha_two", "--select", "id")
+        self.assertEqual(result["rows"], [{"id": 2}])
+        result, _ = self.invoke("query", path, "--where", "text~ALPHA", "--select", "id", "--order-by", "id:asc")
+        self.assertEqual(result["rows"], [{"id": 1}, {"id": 2}, {"id": 5}, {"id": 6}])
+        result, _ = self.invoke("query", path, "--where", "text!~alpha%one", "--select", "id", "--order-by", "id:asc")
+        self.assertEqual(result["rows"], [{"id": 2}, {"id": 3}, {"id": 4}, {"id": 5}, {"id": 6}])
+        result, _ = self.invoke("query", path, "--where", "text!~alpha_two", "--select", "id", "--order-by", "id:asc")
+        self.assertEqual(result["rows"], [{"id": 1}, {"id": 3}, {"id": 4}, {"id": 5}, {"id": 6}])
 
     def test_parameterized_values_cannot_inject_sql(self):
         result, _ = self.invoke("query", self.csv, "--where", "team=A' OR 1=1 --")
@@ -238,3 +265,225 @@ class TestQuery(CliCase):
         self.assertEqual(code, 0)
         self.assertTrue(any('read_parquet' in s for s in conn.sqls))
         self.assertEqual(result['engine_used'], 'duckdb')
+
+    def test_duckdb_sql_guard_rejects_cte_mutations_multistmt_and_external_reads(self):
+        class FakeConn:
+            def execute(self, sql, params=None):
+                if 'LIMIT 0' in sql:
+                    return SimpleNamespace(description=[('id', None)])
+                if 'CREATE VIEW' in sql or 'PRAGMA' in sql:
+                    return SimpleNamespace(description=[])
+                raise AssertionError('Unsafe SQL should not execute: ' + sql)
+            def close(self):
+                pass
+        fake = SimpleNamespace(connect=lambda path: FakeConn())
+        unsafe_queries = (
+            "WITH x AS (SELECT 1) INSERT INTO t VALUES (1)",
+            "SELECT 1; DROP TABLE data",
+            "SELECT * FROM read_csv_auto('/etc/passwd')",
+            "SELECT * FROM parquet_scan('other.parquet')",
+            "COPY data TO 'out.csv'",
+        )
+        with patch('lib.query.importlib.import_module', return_value=fake):
+            for sql in unsafe_queries:
+                with self.subTest(sql=sql):
+                    code, result, _ = self._run_main('query', str(self.csv), '--engine', 'duckdb', '--sql', sql)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(result['error']['code'], 'unsafe_sql')
+
+    def test_duckdb_allows_string_literals_and_uses_fetchmany(self):
+        class StreamingCursor:
+            description = [('text', None)]
+            def __init__(self):
+                self.batches = [[('DROP TABLE data',)], []]
+                self.fetchmany_called = 0
+            def fetchmany(self, n):
+                self.fetchmany_called += 1
+                return self.batches.pop(0)
+            def fetchall(self):
+                raise AssertionError('Should prefer fetchmany over fetchall')
+        cur = StreamingCursor()
+        class FakeConn:
+            def execute(self, sql, params=None):
+                if 'LIMIT 0' in sql:
+                    return SimpleNamespace(description=[('id', None)])
+                if 'CREATE VIEW' in sql or 'PRAGMA' in sql:
+                    return SimpleNamespace(description=[])
+                return cur
+            def close(self):
+                pass
+        fake = SimpleNamespace(connect=lambda path: FakeConn())
+        with patch('lib.query.importlib.import_module', return_value=fake):
+            code, result, _ = self._run_main('query', str(self.csv), '--engine', 'duckdb', '--sql', "SELECT 'DROP TABLE data' AS text")
+        self.assertEqual(code, 0)
+        self.assertGreaterEqual(cur.fetchmany_called, 1)
+        self.assertEqual(result['rows'], [{'text': 'DROP TABLE data'}])
+
+    def test_duckdb_rejects_non_utf8_csv(self):
+        path = self.write('gb.csv', 'id,name\n1,中文\n', 'gb18030')
+        code, result, _ = self._run_main('query', str(path), '--engine', 'duckdb', '--agg', 'count')
+        self.assertEqual(code, 2)
+        self.assertEqual(result['error']['code'], 'encoding_error')
+        self.assertIn('gb18030', result['error']['message'])
+
+    def test_duckdb_sqlite_gz_attaches_extracted_snapshot(self):
+        from lib.query import _query_duckdb
+        database = self.database()
+        compressed = self.gz(database)
+        source = DataSource(compressed)
+        attached = []
+
+        class Cursor:
+            description = [('n', None)]
+            def __init__(self):
+                self.batches = [[(3,)]]
+            def fetchmany(self, n):
+                return self.batches.pop(0) if self.batches else []
+
+        class FakeConn:
+            def execute(self, sql, params=None):
+                if sql.startswith('ATTACH'):
+                    attached.append(Path(re.search(r"ATTACH '([^']*)'", sql).group(1)))
+                    return SimpleNamespace(description=[])
+                if 'LIMIT 0' in sql:
+                    return SimpleNamespace(description=[('id', None), ('name', None), ('score', None)])
+                if 'CREATE VIEW' in sql or 'PRAGMA' in sql or sql.startswith('LOAD'):
+                    return SimpleNamespace(description=[])
+                return Cursor()
+            def close(self):
+                pass
+
+        args = SimpleNamespace(table='users', sql='SELECT count(*) AS n FROM data', limit=10, cell_chars=200,
+                               where=None, select=None, group_by=None, agg=None, order_by=None)
+        with patch('lib.query.importlib.import_module', return_value=SimpleNamespace(connect=lambda path: FakeConn())):
+            result = _query_duckdb(source, args)
+        self.assertEqual(result['engine_used'], 'duckdb')
+        self.assertEqual(result['rows'], [{'n': 3}])
+        self.assertEqual(len(attached), 1)
+        self.assertEqual(attached[0].suffix, '.sqlite')
+        self.assertFalse(attached[0].exists())
+
+    def test_duckdb_timeout_interrupts_and_raises(self):
+        from lib.query import _query_duckdb
+        interrupted = []
+        source = DataSource(self.csv)
+
+        class SlowCursor:
+            description = [('n', None)]
+            def __init__(self):
+                self.calls = 0
+            def fetchmany(self, n):
+                self.calls += 1
+                if self.calls == 1:
+                    time.sleep(.2)
+                    return [(4,)]
+                return []
+
+        class FakeConn:
+            def execute(self, sql, params=None):
+                if 'LIMIT 0' in sql:
+                    return SimpleNamespace(description=[('id', None), ('team', None)])
+                if 'CREATE VIEW' in sql or 'PRAGMA' in sql:
+                    return SimpleNamespace(description=[])
+                return SlowCursor()
+            def interrupt(self):
+                interrupted.append(True)
+            def close(self):
+                pass
+
+        args = SimpleNamespace(table=None, sql='SELECT count(*) AS n FROM data', limit=10, cell_chars=200,
+                               where=None, select=None, group_by=None, agg=None, order_by=None)
+        with patch('lib.query.DUCKDB_TIMEOUT', .02), \
+                patch('lib.query.importlib.import_module', return_value=SimpleNamespace(connect=lambda path: FakeConn())):
+            with self.assertRaises(DataError) as error:
+                _query_duckdb(source, args)
+        self.assertEqual(error.exception.code, 'query_timeout')
+        self.assertTrue(interrupted)
+
+    def test_duckdb_sqlite_gz_snapshot_survives_view_execute_and_fetch(self):
+        database = self.database()
+        compressed = self.gz(database)
+        attached = []
+        observed = {'view': [], 'execute': [], 'fetch': []}
+
+        class Cursor:
+            description = [('n', None)]
+            def __init__(self):
+                self.batches = [[(3,)], []]
+            def fetchmany(self, n):
+                observed['fetch'].append(attached[0].exists())
+                return self.batches.pop(0) if self.batches else []
+
+        class FakeConn:
+            def execute(self, sql, params=None):
+                if sql.startswith('ATTACH'):
+                    attached.append(Path(re.search(r"ATTACH '([^']*)'", sql).group(1)))
+                    return SimpleNamespace(description=[])
+                if 'LIMIT 0' in sql:
+                    observed['view'].append(attached[0].exists())
+                    return SimpleNamespace(description=[('id', None), ('name', None), ('score', None)])
+                if 'CREATE VIEW' in sql or 'PRAGMA' in sql or sql.startswith('LOAD'):
+                    return SimpleNamespace(description=[])
+                observed['execute'].append(attached[0].exists())
+                return Cursor()
+            def close(self):
+                pass
+
+        fake = SimpleNamespace(connect=lambda path: FakeConn())
+        with patch('lib.query.importlib.import_module', return_value=fake):
+            code, result, _ = self._run_main('query', str(compressed), '--engine', 'duckdb', '--table', 'users',
+                                             '--sql', 'SELECT count(*) AS n FROM data')
+        self.assertEqual(code, 0)
+        self.assertEqual(result['rows'], [{'n': 3}])
+        self.assertEqual(len(attached), 1)
+        self.assertEqual(observed['view'], [True])
+        self.assertEqual(observed['execute'], [True])
+        self.assertTrue(observed['fetch'])
+        self.assertTrue(all(observed['fetch']))
+        self.assertFalse(attached[0].exists())
+
+    def test_duckdb_execution_error_becomes_structured_sql_error(self):
+        class FakeConn:
+            def execute(self, sql, params=None):
+                if 'LIMIT 0' in sql:
+                    return SimpleNamespace(description=[('id', None), ('team', None)])
+                if 'CREATE VIEW' in sql or 'PRAGMA' in sql:
+                    return SimpleNamespace(description=[])
+                raise RuntimeError('Parser Error: syntax error')
+            def close(self):
+                pass
+
+        fake = SimpleNamespace(connect=lambda path: FakeConn())
+        with patch('lib.query.importlib.import_module', return_value=fake):
+            code, result, _ = self._run_main('query', str(self.csv), '--engine', 'duckdb', '--sql', 'SELECT * FROM data')
+        self.assertEqual(code, 2)
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['error']['code'], 'sql_error')
+        self.assertIn('Parser Error: syntax error', result['error']['message'])
+
+    def test_duckdb_view_creation_error_becomes_structured_sql_error(self):
+        class FakeConn:
+            def execute(self, sql, params=None):
+                if 'CREATE VIEW' in sql:
+                    raise RuntimeError('Catalog Error: view creation failed')
+                return SimpleNamespace(description=[])
+            def close(self):
+                pass
+
+        fake = SimpleNamespace(connect=lambda path: FakeConn())
+        with patch('lib.query.importlib.import_module', return_value=fake):
+            code, result, _ = self._run_main('query', str(self.csv), '--engine', 'duckdb', '--sql', 'SELECT 1 AS n')
+        self.assertEqual(code, 2)
+        self.assertEqual(result['error']['code'], 'sql_error')
+        self.assertIn('view creation failed', result['error']['message'])
+
+    def test_duckdb_rejects_non_utf8_json_and_jsonl(self):
+        jsonl = self.write('gb.jsonl', '{"id":1,"name":"中文"}\n', 'gb18030')
+        document = self.write('utf16.json', '[{"id":1,"name":"中文"}]', 'utf-16')
+        for path, label in ((jsonl, 'JSONL'), (document, 'JSON')):
+            with self.subTest(format=label):
+                code, result, _ = self._run_main('query', str(path), '--engine', 'duckdb', '--agg', 'count')
+                self.assertEqual(code, 2)
+                self.assertEqual(result['error']['code'], 'encoding_error')
+                self.assertIn('DuckDB ' + label + ' reader requires UTF-8', result['error']['message'])
+                self.assertIn('--engine sqlite', result['error']['message'])

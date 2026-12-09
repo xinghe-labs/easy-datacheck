@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Portable, dependency-free entrypoint for easy-datakit (Python >= 3.9)."""
+"""Portable, dependency-free entrypoint for easy-datacheck (Python >= 3.9)."""
 from __future__ import annotations
 
 import sys

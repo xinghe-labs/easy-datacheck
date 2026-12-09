@@ -31,7 +31,7 @@ class TestLimits(CliCase):
         import subprocess
         import sys
         from support import CLI
-        for name in ("doctor", "profile", "query", "sample", "logs"):
+        for name in ("doctor", "profile", "query", "diff", "sample", "logs"):
             run = subprocess.run([sys.executable, "-B", str(CLI), name, "--help"], capture_output=True, encoding="utf-8", timeout=10)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn("--json", run.stdout)
@@ -45,9 +45,11 @@ class TestLimits(CliCase):
         self.assertLessEqual(len(run.stdout), 256)
 
     def test_redaction_in_table_cells_and_error_output(self):
-        result, run = self.invoke("sample", self.write("private.csv", "password,note\nsecret123,Bearer abcdef\n"))
+        result, run = self.invoke("sample", self.write("private.csv", "password,db_password,note,prompt_token\nsecret123,dbsecret456,Bearer abcdef,512\n"))
         self.assertNotIn("secret123", run.stdout)
+        self.assertNotIn("dbsecret456", run.stdout)
         self.assertNotIn("abcdef", run.stdout)
+        self.assertEqual(result["rows"][0]["prompt_token"], "512")
         result, run = self.invoke("profile", self.directory / "password=secret456.csv", ok=False)
         self.assertNotIn("secret456", run.stdout + run.stderr)
 
@@ -76,7 +78,7 @@ class TestLimits(CliCase):
 
     def test_python39_syntax_and_no_external_imports(self):
         allowed = {"argparse", "codecs", "collections", "contextlib", "csv", "datetime", "gzip", "hashlib", "io", "json",
-                   "importlib", "ipaddress", "lib", "math", "pathlib", "platform", "random", "re", "sqlite3", "sys", "tempfile", "time", "__future__"}
+                   "importlib", "ipaddress", "lib", "math", "pathlib", "platform", "random", "re", "sqlite3", "sys", "tempfile", "threading", "time", "__future__"}
         for path in (ROOT / "scripts").rglob("*.py"):
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 9))
             for node in ast.walk(tree):

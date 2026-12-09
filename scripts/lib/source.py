@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import codecs
 import csv
+import datetime as dt
 import gzip
+import importlib
 import json
 import sqlite3
 import tempfile
@@ -33,18 +35,46 @@ def binary_open(path):
     return gzip.open(path, "rb") if path.suffix.lower() == ".gz" else path.open("rb")
 
 
+def _parquet_value(value):
+    """Make DuckDB scalar types JSON-safe without importing optional modules."""
+    if isinstance(value, dict):
+        return {str(key): _parquet_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_parquet_value(item) for item in value]
+    if isinstance(value, (dt.datetime, dt.date, dt.time)):
+        return value.isoformat()
+    if isinstance(value, dt.timedelta):
+        return str(value)
+    if isinstance(value, bytes):
+        return value.hex()
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+
 def detect_encoding(path):
     with binary_open(path) as stream:
-        sample = stream.read(65536)
+        # One extra byte distinguishes "sample is the whole file" from "more follows".
+        probe = stream.read(65537)
+    sample, at_eof = probe[:65536], len(probe) < 65537
     if sample.startswith(codecs.BOM_UTF8):
         return "utf-8-sig"
+    for bom in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+        if sample.startswith(bom):
+            # final=True only at real EOF, so a surrogate pair split at the
+            # 64 KiB boundary is not a false failure.
+            try:
+                codecs.getincrementaldecoder("utf-16")().decode(sample, final=at_eof)
+            except UnicodeDecodeError as exc:
+                raise DataError("encoding_error", "UTF-16 input is truncated or contains an invalid surrogate; transcode it before retrying.") from exc
+            return "utf-16"
     for encoding in ("utf-8", "gb18030"):
         try:
             codecs.getincrementaldecoder(encoding)().decode(sample, final=False)
             return encoding
         except UnicodeDecodeError:
             pass
-    raise DataError("encoding_error", "Input is not UTF-8 or GB18030/GBK; transcode it before retrying.")
+    raise DataError("encoding_error", "Input is not UTF-8, UTF-16, or GB18030/GBK; transcode it before retrying.")
 
 
 @contextmanager
@@ -74,22 +104,30 @@ def deadline(connection, seconds=5.0):
 
 
 @contextmanager
+def sqlite_snapshot_path(path):
+    """Yield a plain SQLite path, decompressing .gz into a bounded temporary snapshot."""
+    path = Path(path)
+    if path.suffix.lower() != ".gz":
+        yield path
+        return
+    with tempfile.TemporaryDirectory(prefix="easy-datacheck-") as temp:
+        target = Path(temp) / "snapshot.sqlite"
+        with binary_open(path) as src, target.open("wb") as dst:
+            size = 0
+            while True:
+                chunk = src.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > 512 * 1024 * 1024:
+                    raise DataError("resource_limit", "Compressed SQLite exceeds the 512 MiB snapshot limit.")
+                dst.write(chunk)
+        yield target
+
+
+@contextmanager
 def readonly_database(path):
-    manager = tempfile.TemporaryDirectory(prefix="easy-datakit-") if path.suffix.lower() == ".gz" else _no_temp()
-    with manager as temp:
-        target = path
-        if temp:
-            target = Path(temp) / "snapshot.sqlite"
-            with binary_open(path) as src, target.open("wb") as dst:
-                size = 0
-                while True:
-                    chunk = src.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    size += len(chunk)
-                    if size > 512 * 1024 * 1024:
-                        raise DataError("resource_limit", "Compressed SQLite exceeds the 512 MiB snapshot limit.")
-                    dst.write(chunk)
+    with sqlite_snapshot_path(path) as target:
         connection = sqlite3.connect(target.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
         try:
             connection.execute("PRAGMA query_only = ON")
@@ -101,11 +139,6 @@ def readonly_database(path):
             yield connection
         finally:
             connection.close()
-
-
-@contextmanager
-def _no_temp():
-    yield None
 
 
 def table_names(connection):
@@ -240,7 +273,31 @@ class DataSource:
         if self.format == "log":
             raise DataError("unsupported_operation", "Use profile or logs for plain text logs.")
         if self.format == "parquet":
-            raise DataError("unsupported_operation", "Parquet inputs require query --engine duckdb (or auto) with duckdb installed.")
+            try:
+                duckdb = importlib.import_module("duckdb")
+            except Exception as exc:
+                raise DataError("optional_dependency_missing", "Parquet inputs require optional package 'duckdb'. Install it in an authorized environment.") from exc
+            connection = duckdb.connect(":memory:")
+            try:
+                connection.execute("PRAGMA enable_progress_bar=false")
+                path_sql = str(self.path).replace("'", "''")
+                cursor = connection.execute("SELECT * FROM read_parquet('" + path_sql + "')")
+                self.columns = [item[0] for item in (cursor.description or [])]
+                if len(self.columns) > MAX_COLUMNS:
+                    raise DataError("resource_limit", "Input exceeds the 256-column limit.")
+                if hasattr(cursor, "fetchmany"):
+                    while True:
+                        batch = cursor.fetchmany(1024)
+                        if not batch:
+                            break
+                        for values in batch:
+                            yield self.normalize(dict(zip(self.columns, (_parquet_value(item) for item in values))))
+                else:
+                    for values in cursor.fetchall():
+                        yield self.normalize(dict(zip(self.columns, (_parquet_value(item) for item in values))))
+            finally:
+                connection.close()
+            return
         if self.format == "sqlite":
             with readonly_database(self.path) as connection:
                 self.table = choose_table(connection, self.table)

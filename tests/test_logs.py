@@ -1,4 +1,5 @@
 from support import CliCase
+import json
 from lib.common import redact
 from lib.logs import canonical
 
@@ -130,3 +131,62 @@ class TestLogs(CliCase):
     def test_redact_header_and_key_spellings(self):
         for value in ('Authorization: Bearer abcdef', 'Authorization: Basic abcdef', 'api-key="secret value"', "password='a b c'", "token=abc&next=2", "sk-abcdefghijklmnop"):
             self.assertIn("[REDACTED]", redact(value))
+
+    def test_go_slash_and_clf_timestamps_start_new_events(self):
+        path = self.write("slash.log", "2026/12/09 12:00:00 ERROR first one\n"
+                                        "  2026/12/09 12:00:01 ERROR first one\n"
+                                        "09/Dec/2026:12:00:02 +0800 ERROR third one\n")
+        result, _ = self.invoke("logs", path)
+        self.assertEqual(result["event_count"], 3)
+        self.assertEqual(result["severity_counts"], {"ERROR": 3})
+        self.assertEqual(result["time_range"], {"first": "2026-12-09T04:00:02Z", "last": "2026-12-09T12:00:01Z"})
+        groups = [group for group in result["groups"] if "first one" in group["signature"]]
+        self.assertEqual(groups[0]["count"], 2)
+
+    def test_json_structured_logs_with_multiline_stacktrace_and_epoch(self):
+        records = [
+            {"level": "error", "ts": 1700000000, "msg": "request failed",
+             "stack": 'Traceback (most recent call last):\n  File "a.py", line 1\nValueError: boom'},
+            {"message": "recovered", "time": 1700000001000, "severity": "warn"},
+            {"error": "disk full"},
+        ]
+        path = self.write("json.log", "".join(json.dumps(record) + "\n" for record in records))
+        result, _ = self.invoke("logs", path, "--cell-chars", "4096", "--level", "WARN,ERROR")
+        self.assertEqual(result["event_count"], 3)
+        self.assertEqual(result["severity_counts"], {"ERROR": 2, "WARN": 1})
+        self.assertEqual(result["time_range"], {"first": "2023-11-14T22:13:20Z", "last": "2023-11-14T22:13:21Z"})
+        self.assertTrue(any("ValueError: boom" in group["sample"] for group in result["groups"]))
+        self.assertTrue(any("recovered" in group["sample"] for group in result["groups"]))
+
+    def test_json_structured_logs_are_redacted_and_do_not_break_plain_text(self):
+        path = self.write("mixed.log", json.dumps({"level": "info", "msg": "token=raw-secret"}) + "\n"
+                                         + 'Traceback (most recent call last):\n  File "a.py", line 1\nValueError: plain\n'
+                                         + json.dumps({"level": "error", "msg": "json secret", "stack": "token=other-secret"}) + "\n")
+        result, run = self.invoke("logs", path, "--cell-chars", "4096")
+        self.assertNotIn("raw-secret", run.stdout)
+        self.assertNotIn("other-secret", run.stdout)
+        self.assertIn("ValueError", run.stdout)
+        self.assertEqual(result["event_count"], 3)
+
+    def test_also_scans_rotated_shards_and_shares_scan_cap(self):
+        first = self.write("app.log", "2026-01-01T00:00:01Z ERROR first shard failure\n")
+        second = self.write("app.rotated.log", "2026-01-01T00:00:02Z ERROR second shard failure\n"
+                                                 "2026-01-01T00:00:03Z WARN third shard warning\n")
+        compressed = self.gz(second)
+        result, _ = self.invoke("logs", first, "--also", compressed, "--cell-chars", "4096")
+        self.assertEqual(result["scanned_lines"], 3)
+        self.assertEqual(result["line_count"], 3)
+        self.assertFalse(result["truncated"])
+        self.assertEqual(result["event_count"], 3)
+        self.assertEqual(result["severity_counts"], {"ERROR": 2, "WARN": 1})
+        self.assertEqual(result["path"], str(first.resolve()))
+        self.assertEqual(result["extra_paths"], [str(compressed.resolve())])
+        result, _ = self.invoke("logs", first)
+        self.assertNotIn("extra_paths", result)
+        result, _ = self.invoke("logs", first, "--also", compressed, "--max-scan-rows", "2")
+        self.assertEqual(result["scanned_lines"], 2)
+        self.assertTrue(result["truncated"])
+        self.assertIsNone(result["line_count"])
+        self.assertEqual(result["event_count"], 2)
+        result, _ = self.invoke("logs", first, "--also", self.write("data.csv", "id\n1\n"), ok=False)
+        self.assertEqual(result["error"]["code"], "unsupported_operation")

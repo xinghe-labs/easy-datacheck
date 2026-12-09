@@ -1,4 +1,4 @@
-# easy-datakit references
+# easy-datacheck references
 
 Load only the reference needed for the task. No network access is needed.
 

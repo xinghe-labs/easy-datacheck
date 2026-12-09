@@ -1,4 +1,4 @@
-# easy-datakit command reference
+# easy-datacheck command reference
 
 All examples run from the skill directory. Input paths may be absolute or relative to the current working directory; quoting supports spaces and Chinese characters. Python >= 3.9 and the standard library are the only runtime requirements.
 
@@ -10,9 +10,9 @@ Load command details only as needed:
 ## Common interface
 
 ```powershell
-python -B scripts/easy-datakit.py --help
-python -B scripts/easy-datakit.py profile --help
-python -B scripts/easy-datakit.py doctor --json
+python -B scripts/easy-datacheck.py --help
+python -B scripts/easy-datacheck.py profile --help
+python -B scripts/easy-datacheck.py doctor --json
 ```
 
 | Flag | Default | Meaning |
@@ -27,7 +27,7 @@ Common flags work before or after the subcommand; the latter value wins. `--help
 Success exits 0. Input, argument, SQL and safety failures exit 2 with:
 
 ```json
-{"ok":false,"skill":"easy-datakit","command":"query","error":{"code":"unsafe_sql","message":"Only SELECT, WITH ... SELECT, and EXPLAIN QUERY PLAN are allowed."},"output_truncated":false}
+{"ok":false,"skill":"easy-datacheck","command":"query","error":{"code":"unsafe_sql","message":"Only SELECT, WITH ... SELECT, and EXPLAIN QUERY PLAN are allowed."},"output_truncated":false}
 ```
 
 Interrupts exit 130. Error messages are always redacted, including when `logs --no-redact` is used. A closed stdout pipe ends quietly. Output is JSON rather than a formatted terminal table so agents do not have to parse presentation text.
@@ -42,10 +42,11 @@ Interrupts exit 130. Error messages are always redacted, including when `logs --
 | `.jsonl`, `.ndjson` | One JSON value per nonblank physical line |
 | `.json` | A root array streamed record by record, or one root object interpreted as one row |
 | `.sqlite`, `.db` | Tables/views in a read-only SQLite connection |
+| `.parquet` | Columnar input for `profile`, `sample`, `diff` and `query`; requires the optional `duckdb` package |
 | `.log`, `.txt` | Plain logs for profile/logs commands |
 | Any above + `.gz` | Decompress on the fly; SQLite uses a temporary read-only snapshot |
 
-Extensions are case-insensitive. Text detection checks a maximum of 64 KiB with incremental decoders: UTF-8 BOM, UTF-8, then GB18030 (GBK compatible). Pure ASCII is UTF-8. Encoding detection is heuristic; a later invalid byte causes `encoding_error` rather than silent replacement. Unsupported encodings need transcoding. CSV dialect selection is explicit by extension, not guessed.
+Extensions are case-insensitive. Text detection checks a maximum of 64 KiB with incremental decoders: UTF-8 BOM, UTF-16 BOM (LE/BE), UTF-8, then GB18030 (GBK compatible). Pure ASCII is UTF-8. UTF-16 with a BOM is decoded as `utf-16` by the same readers used for CSV/TSV/JSONL/JSON/logs. Encoding detection is heuristic; a later invalid byte causes `encoding_error` rather than silent replacement. Unsupported encodings need transcoding. CSV dialect selection is explicit by extension, not guessed. Parquet is only readable when `duckdb` is installed; no package is installed automatically.
 
 Blank CSV/JSONL lines are ignored. Ragged/broken CSV records and invalid/oversized JSONL lines are skipped, counted in `malformed_rows` and described by bounded `warnings`. A broken multiline CSV record can consume the remainder of that record. Invalid root JSON is a hard error when reached. Head/limited scans intentionally do not validate the unread remainder. Empty/duplicate CSV headers get unique names; JSON keys are the union of observed keys. Missing keys count as null. Nested values become JSON text; scalar JSONL/array elements use column `value`. SQLite BLOBs are displayed as hex.
 
@@ -56,4 +57,4 @@ Blank CSV/JSONL lines are ignored. Ragged/broken CSV records and invalid/oversiz
 - Maximum JSON record/physical text line: 4 Mi characters; CSV fields: 1 Mi characters. Oversized JSONL lines are skipped with counts, oversized CSV physical lines and JSON records fail, oversized log lines are omitted and counted. Nested/large field previews are trimmed at 1 Mi characters, with `cells_truncated` disclosed. Malformed deep JSON fails cleanly.
 - Compressed SQLite snapshots are limited to 512 MiB decompressed on disk and cleaned on exit. Input databases are never overwritten. Live SQLite locking/WAL conditions can still cause read failures; use an authorized consistent snapshot if necessary.
 - A high output budget does not remove scan/import/memory limits. Use a narrower SELECT, filters, smaller `--n` or a chosen SQLite table to get focused evidence.
-- `invalid_arguments`: inspect the subcommand's `--help`. `file_not_found`: check path and working directory. `encoding_error`: transcode to UTF-8. `invalid_json`: repair the file or use valid JSONL records. `table_required`: inspect `profile` then select `--table`. `unsafe_sql`: use one read-only SELECT. `query_timeout`: narrow the query or query an indexed SQLite table. `resource_limit`: reduce input or use SQLite.
+- `invalid_arguments`: inspect the subcommand's `--help`. `file_not_found`: check path and working directory. `encoding_error`: transcode to UTF-8 (or provide a BOM-marked UTF-16 file). `invalid_json`: repair the file or use valid JSONL records. `table_required`: inspect `profile` then select `--table`. `unsafe_sql`: use one read-only SELECT. `query_timeout`: narrow the query or query an indexed SQLite table. `optional_dependency_missing`: install `duckdb` in an authorized environment or choose a supported tabular/SQLite input. `resource_limit`: reduce input or use SQLite.

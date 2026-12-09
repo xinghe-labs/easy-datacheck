@@ -11,13 +11,13 @@ from contextlib import closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CLI = ROOT / "scripts" / "easy-datakit.py"
+CLI = ROOT / "scripts" / "easy-datacheck.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 
 
 class CliCase(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="datakit-test-")
+        self.temp = tempfile.TemporaryDirectory(prefix="datacheck-test-")
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
 

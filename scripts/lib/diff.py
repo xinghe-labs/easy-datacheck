@@ -1,19 +1,41 @@
 """Compare two local datasets and summarize schema/value drift."""
 from __future__ import annotations
 
+import hashlib
 import json
 from contextlib import closing
 
 from .common import DataError, sanitize, typed
-from .source import DataSource, choose_table, readonly_database
+from .source import choose_table, readonly_database
+
+DIFF_BYTES = 64 * 1024 * 1024
 
 
-def _scan(source, max_scan_rows):
+def _value_digest(value):
+    if isinstance(value, bytes):
+        normalized = {"bytes": value.hex()}
+    elif isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
+        normalized = None
+    else:
+        normalized = value
+    encoded = json.dumps(normalized, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(encoded.encode("utf-8")).digest()[:16]
+
+
+def _row_memory(preview, digests):
+    return (len(json.dumps(preview, ensure_ascii=False).encode("utf-8"))
+            + len(preview) * 96 + len(digests) * 64 + 128)
+
+
+def _scan(source, max_scan_rows, key=None, cell_chars=200, byte_budget=DIFF_BYTES):
     columns = []
     seen = set()
     stats = {}
+    rows = {} if key else None
     count = 0
     truncated = False
+    duplicate_keys = 0
+    retained_bytes = 0
     with closing(source.rows()) as iterator:
         for row in iterator:
             if count >= max_scan_rows:
@@ -28,19 +50,33 @@ def _scan(source, max_scan_rows):
             for name in columns:
                 item = stats[name]
                 item["present"] += 1
-                kind, value = typed(row.get(name))
+                kind, _ = typed(row.get(name))
                 if kind == "null":
                     item["nulls"] += 1
                 else:
-                    if kind in ("int", "float"):
-                        item["types"].add("number")
-                    else:
-                        item["types"].add(kind)
+                    item["types"].add("number" if kind in ("int", "float") else kind)
+            if key:
+                key_value = row.get(key)
+                _, key_norm = typed(key_value)
+                key_text = json.dumps(key_norm, ensure_ascii=False, sort_keys=True)
+                if key_text in rows:
+                    duplicate_keys += 1
+                    continue
+                preview = sanitize(row, cell_chars)
+                digests = {name: _value_digest(row.get(name)) for name in row.keys()}
+                retained_bytes += _row_memory(preview, digests)
+                if retained_bytes > byte_budget:
+                    raise DataError("resource_limit", "Keyed diff exceeds the 64 MiB memory budget; lower --max-scan-rows or omit --key.")
+                rows[key_text] = {
+                    "key": sanitize(key_value, cell_chars) if key_norm is not None else None,
+                    "preview": preview,
+                    "digests": digests,
+                }
     for name in list(source.columns):
         if name not in seen:
             columns.append(name)
             stats[name] = {"types": set(), "nulls": 0, "present": 0}
-    return columns, stats, count, truncated
+    return columns, stats, count, truncated, rows, duplicate_keys, retained_bytes
 
 
 def _type_name(info):
@@ -57,47 +93,6 @@ def _null_rate(info, rows):
     return (nulls / rows) if rows else 0.0
 
 
-def _load_keyed(source, key, max_scan_rows, cell_chars):
-    columns = []
-    seen = set()
-    stats = {}
-    rows = {}
-    count = 0
-    truncated = False
-    duplicate_keys = 0
-    with closing(source.rows()) as iterator:
-        for row in iterator:
-            if count >= max_scan_rows:
-                truncated = True
-                break
-            count += 1
-            for name in row.keys():
-                if name not in seen:
-                    seen.add(name)
-                    columns.append(name)
-                    stats[name] = {"types": set(), "nulls": 0, "present": 0}
-            for name in columns:
-                item = stats[name]
-                item["present"] += 1
-                kind, value = typed(row.get(name))
-                if kind == "null":
-                    item["nulls"] += 1
-                else:
-                    item["types"].add("number" if kind in ("int", "float") else kind)
-            key_value = row.get(key)
-            _, key_norm = typed(key_value)
-            key_text = json.dumps(key_norm, ensure_ascii=False, sort_keys=True)
-            if key_text in rows:
-                duplicate_keys += 1
-                continue
-            rows[key_text] = {"key": key_value if key_norm is not None else None, "row": sanitize(row, cell_chars)}
-    for name in list(source.columns):
-        if name not in seen:
-            columns.append(name)
-            stats[name] = {"types": set(), "nulls": 0, "present": 0}
-    return columns, stats, count, truncated, rows, duplicate_keys
-
-
 def diff_sources(left, right, args):
     if left.format == "sqlite":
         with readonly_database(left.path) as connection:
@@ -106,12 +101,12 @@ def diff_sources(left, right, args):
         with readonly_database(right.path) as connection:
             right.table = choose_table(connection, args.table_right)
 
-    if args.key:
-        left_columns, left_stats, left_rows, left_truncated, left_map, left_dups = _load_keyed(left, args.key, args.max_scan_rows, args.cell_chars)
-        right_columns, right_stats, right_rows, right_truncated, right_map, right_dups = _load_keyed(right, args.key, args.max_scan_rows, args.cell_chars)
-    else:
-        left_columns, left_stats, left_rows, left_truncated = _scan(left, args.max_scan_rows)
-        right_columns, right_stats, right_rows, right_truncated = _scan(right, args.max_scan_rows)
+    left_columns, left_stats, left_rows, left_truncated, left_map, left_dups, left_bytes = _scan(
+        left, args.max_scan_rows, key=args.key, cell_chars=args.cell_chars
+    )
+    right_columns, right_stats, right_rows, right_truncated, right_map, right_dups, _ = _scan(
+        right, args.max_scan_rows, key=args.key, cell_chars=args.cell_chars, byte_budget=max(1, DIFF_BYTES - left_bytes)
+    )
 
     left_set = set(left_columns)
     right_set = set(right_columns)
@@ -153,21 +148,27 @@ def diff_sources(left, right, args):
         changed = []
         changed_count = 0
         shared = [name for name in common if name != args.key]
+        null_digest = _value_digest(None)
         for key_text in left_map.keys():
             if key_text not in right_map:
                 continue
-            left_row = left_map[key_text]["row"]
-            right_row = right_map[key_text]["row"]
-            diffs = []
-            for name in shared:
-                if json.dumps(left_row.get(name), ensure_ascii=False, sort_keys=True) != json.dumps(right_row.get(name), ensure_ascii=False, sort_keys=True):
-                    diffs.append(name)
+            left_entry = left_map[key_text]
+            right_entry = right_map[key_text]
+            left_digests = left_entry["digests"]
+            right_digests = right_entry["digests"]
+            diffs = [
+                name for name in shared
+                if left_digests.get(name, null_digest) != right_digests.get(name, null_digest)
+            ]
             if diffs:
                 changed_count += 1
                 if len(changed) < args.limit:
+                    left_row = left_entry["preview"]
+                    right_row = right_entry["preview"]
                     changed.append({
-                        "key": left_map[key_text]["key"],
+                        "key": left_entry["key"],
                         "changed_columns": diffs[:20],
+                        "changed_columns_truncated": len(diffs) > 20,
                         "left": {name: left_row.get(name) for name in [args.key] + diffs[:20]},
                         "right": {name: right_row.get(name) for name in [args.key] + diffs[:20]},
                     })

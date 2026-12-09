@@ -22,5 +22,20 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -B scripts/easy-datakit.py doctor --json
+      - run: python -B scripts/easy-datacheck.py doctor --json
       - run: python -B -m unittest discover -s tests -v
+
+  optional-duckdb:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install duckdb
+      - run: python -B scripts/easy-datacheck.py doctor --json
+      - run: python -B tests/duckdb_integration.py
