@@ -3,10 +3,44 @@ import datetime
 import decimal
 import json
 import io
+import zipfile
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from support import CliCase
+
+XLSX_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+XLSX_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+XLSX_PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+
+def xlsx_bytes(sheets, shared=None):
+    """Build a minimal multi-sheet XLSX archive in memory."""
+    workbook = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+                '<workbook xmlns="%s" xmlns:r="%s"><sheets>' % (XLSX_MAIN, XLSX_REL)]
+    relationships = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+                     '<Relationships xmlns="%s">' % XLSX_PKG_REL]
+    for index, (name, _) in enumerate(sheets, 1):
+        workbook.append('<sheet name="%s" sheetId="%d" r:id="rId%d"/>' % (name, index, index))
+        relationships.append(
+            '<Relationship Id="rId%d" Type="%s/worksheet" Target="worksheets/sheet%d.xml"/>'
+            % (index, XLSX_REL, index))
+    workbook.append("</sheets></workbook>")
+    relationships.append("</Relationships>")
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("xl/workbook.xml", "".join(workbook))
+        archive.writestr("xl/_rels/workbook.xml.rels", "".join(relationships))
+        if shared is not None:
+            archive.writestr("xl/sharedStrings.xml",
+                             '<?xml version="1.0"?><sst xmlns="%s">%s</sst>' % (XLSX_MAIN, shared))
+        for index, (_, rows) in enumerate(sheets, 1):
+            archive.writestr(
+                "xl/worksheets/sheet%d.xml" % index,
+                '<?xml version="1.0"?><worksheet xmlns="%s"><sheetData>%s</sheetData></worksheet>'
+                % (XLSX_MAIN, rows))
+    return buffer.getvalue()
 
 
 class FakeCursor:
@@ -46,7 +80,155 @@ class FakeDuckDB:
 
 
 class TestFormats(CliCase):
-    def test_json_exponent_crossing_chunk_boundary(self):
+    def test_xlsx_profile_shared_inline_sparse_bool_error_and_numeric(self):
+        shared = "".join("<si>%s</si>" % item for item in (
+            "<t>id</t>", "<t>code</t>", "<t>active</t>", "<t>amount</t>",
+            "<t>ORD-1042</t>", "<t>ORD-2000</t>",
+            "<r><t>Rich</t></r><r><t> Text</t></r>",
+            "<t>张三</t>", "<t>London</t>",
+        ))
+        orders = "".join((
+            '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c>'
+            '<c r="C1" t="s"><v>2</v></c><c r="D1" t="s"><v>3</v></c>'
+            '<c r="E1" t="inlineStr"><is><t>note</t></is></c></row>',
+            '<row r="2"><c r="A2"><v>1</v></c><c r="B2" t="s"><v>4</v></c>'
+            '<c r="C2" t="b"><v>true</v></c><c r="D2"><v>10.5</v></c>'
+            '<c r="E2" t="inlineStr"><is><t>hello</t></is></c></row>',
+            '<row r="3"><c r="A3"><v>2</v></c><c r="C3" t="b"><v>false</v></c>'
+            '<c r="D3"><v>20</v></c></row>',
+            '<row r="4"><c r="A4"><v>3</v></c><c r="B4" t="s"><v>6</v></c>'
+            '<c r="C4" t="b"><v>0</v></c><c r="D4"><v>30</v></c>'
+            '<c r="E4" t="e"><v>#DIV/0!</v></c></row>',
+            '<row r="5"><c r="A5"><v>4</v></c><c r="B5" t="str"><v>computed</v></c>'
+            '<c r="C5" t="b"><v>1</v></c><c r="D5"><v>1</v></c>'
+            '<c r="E5" t="inlineStr"><is><r><t>In</t></r><r><t>line</t></r></is></c></row>',
+        ))
+        people = "".join((
+            '<row r="1"><c r="A1" t="inlineStr"><is><t>name</t></is></c>'
+            '<c r="B1" t="inlineStr"><is><t>city</t></is></c></row>',
+            '<row r="2"><c r="A2" t="s"><v>7</v></c>'
+            '<c r="B2" t="inlineStr"><is><t>Beijing</t></is></c></row>',
+            '<row r="3"><c r="A3" t="inlineStr"><is><t>Bob</t></is></c>'
+            '<c r="B3" t="s"><v>8</v></c></row>',
+        ))
+        path = self.write("orders.xlsx", xlsx_bytes((("Orders", orders), ("People", people)), shared))
+        result, run = self.invoke("profile", path, "--json")
+        self.assertEqual(result["format"], "xlsx")
+        self.assertIsNone(result["encoding"])
+        self.assertEqual(result["sheet"], "Orders")
+        self.assertEqual(result["sheets"], ["Orders", "People"])
+        self.assertEqual(result["column_names"], ["id", "code", "active", "amount", "note"])
+        self.assertEqual(result["row_count"], 4)
+        columns = {column["name"]: column for column in result["columns"]}
+        self.assertEqual(columns["code"]["null_count"], 1)
+        self.assertEqual(columns["note"]["null_count"], 2)
+        self.assertEqual(columns["active"]["type"], "bool")
+        self.assertEqual(columns["active"]["top_values"][0]["count"], 2)
+        self.assertEqual(columns["amount"]["type"], "float")
+        self.assertEqual(columns["amount"]["numeric"]["min"], 1)
+        self.assertEqual(columns["amount"]["numeric"]["max"], 30)
+        self.assertEqual(columns["amount"]["numeric"]["count"], 4)
+        shapes = {item["shape"] for item in columns["code"]["top_shapes"]}
+        self.assertIn("AAA-9999", shapes)
+        self.assertIn("Aaaa Aaaa", shapes)
+        self.assertIn("aaaaaaaa", shapes)
+        self.assertEqual(columns["id"]["suggested_role"], "identifier")
+        sample, _ = self.invoke("sample", path, "--n", "10")
+        self.assertEqual(sample["rows"], [
+            {"id": 1, "code": "ORD-1042", "active": True, "amount": 10.5, "note": "hello"},
+            {"id": 2, "code": None, "active": False, "amount": 20, "note": None},
+            {"id": 3, "code": "Rich Text", "active": False, "amount": 30, "note": None},
+            {"id": 4, "code": "computed", "active": True, "amount": 1, "note": "Inline"},
+        ])
+        self.assertIn("ORD-1042", run.stdout)
+
+    def test_xlsx_sheet_selection_and_query(self):
+        shared = "".join("<si><t>%s</t></si>" % item for item in ("张三", "London"))
+        people = "".join((
+            '<row r="1"><c r="A1" t="inlineStr"><is><t>name</t></is></c>'
+            '<c r="B1" t="inlineStr"><is><t>city</t></is></c></row>',
+            '<row r="2"><c r="A2" t="s"><v>0</v></c>'
+            '<c r="B2" t="inlineStr"><is><t>Beijing</t></is></c></row>',
+            '<row r="3"><c r="A3" t="inlineStr"><is><t>Bob</t></is></c>'
+            '<c r="B3" t="s"><v>1</v></c></row>',
+        ))
+        orders = "".join((
+            '<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c>'
+            '<c r="B1" t="inlineStr"><is><t>amount</t></is></c></row>',
+            '<row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>10.5</v></c></row>',
+            '<row r="3"><c r="A3"><v>2</v></c><c r="B3"><v>20</v></c></row>',
+        ))
+        path = self.write("commands.xlsx", xlsx_bytes((("Orders", orders), ("People", people)), shared))
+        sample, _ = self.invoke("sample", path, "--sheet", "People", "--n", "10")
+        self.assertEqual(sample["sheet"], "People")
+        self.assertEqual(sample["rows"], [{"name": "张三", "city": "Beijing"},
+                                          {"name": "Bob", "city": "London"}])
+        query, _ = self.invoke("query", path, "--sql", "SELECT count(*) AS n, sum(amount) AS total FROM data")
+        self.assertEqual(query["sheet"], "Orders")
+        self.assertEqual(query["rows"], [{"n": 2, "total": 30.5}])
+        query, _ = self.invoke("query", path, "--sheet", "People", "--select", "name", "--limit", "1")
+        self.assertEqual(query["rows"], [{"name": "张三"}])
+
+    def test_xlsx_diff_with_sheet_flags_and_unknown_sheet(self):
+        shared = "".join("<si>%s</si>" % item for item in (
+            "<t>id</t>", "<t>value</t>", "<t>a</t>", "<t>b</t>",
+        ))
+        header = ('<row r="1"><c r="A1" t="s"><v>0</v></c>'
+                  '<c r="B1" t="s"><v>1</v></c></row>')
+        left_orders = header + "".join((
+            '<row r="2"><c r="A2"><v>1</v></c><c r="B2" t="s"><v>2</v></c></row>',
+            '<row r="3"><c r="A3"><v>2</v></c><c r="B3" t="s"><v>3</v></c></row>',
+        ))
+        right_orders = header + "".join((
+            '<row r="2"><c r="A2"><v>2</v></c><c r="B2" t="s"><v>3</v></c></row>',
+            '<row r="3"><c r="A3"><v>3</v></c><c r="B3" t="inlineStr"><is><t>c</t></is></c></row>',
+        ))
+        other = ('<row r="1"><c r="A1" t="inlineStr"><is><t>other</t></is></c></row>'
+                 '<row r="2"><c r="A2" t="inlineStr"><is><t>x</t></is></c></row>')
+        left = self.write("left.xlsx", xlsx_bytes((("Orders", left_orders), ("Other", other)), shared))
+        right = self.write("right.xlsx", xlsx_bytes((("Orders", right_orders), ("Other", other)), shared))
+        result, _ = self.invoke("diff", left, right, "--sheet-left", "Orders", "--sheet-right", "Orders", "--key", "id")
+        self.assertEqual(result["left"]["sheet"], "Orders")
+        self.assertEqual(result["right"]["sheet"], "Orders")
+        self.assertEqual(result["left_rows"], 2)
+        self.assertEqual(result["right_rows"], 2)
+        self.assertEqual(result["keys_added"], [3])
+        self.assertEqual(result["keys_removed"], [1])
+        self.assertEqual(result["rows_changed_count"], 0)
+        result, _ = self.invoke("profile", left, "--sheet", "Missing", ok=False)
+        self.assertEqual(result["error"]["code"], "unknown_sheet")
+        result, _ = self.invoke("profile", self.write("broken.xlsx", b"not a zip"), ok=False)
+        self.assertEqual(result["error"]["code"], "invalid_xlsx")
+        corrupt = bytearray(xlsx_bytes((("Orders", left_orders),), shared))
+        for index in range(60, 90):
+            corrupt[index] ^= 0xFF
+        result, _ = self.invoke("profile", self.write("corrupt.xlsx", bytes(corrupt)), ok=False)
+        self.assertEqual(result["error"]["code"], "invalid_xlsx")
+
+    def test_stdin_csv_and_jsonl_with_format(self):
+        result, _ = self.invoke("profile", "-", "--format", "csv", stdin="id,name\n1,中文\n2,other\n")
+        self.assertEqual(result["format"], "csv")
+        self.assertEqual(result["column_names"], ["id", "name"])
+        self.assertEqual(result["row_count"], 2)
+        self.assertEqual(result["path"], "-")
+        result, _ = self.invoke("query", "-", "--format", "jsonl", "--sql", "SELECT count(*) AS n FROM data",
+                                stdin='{"id":1}\n{"id":2}\n{"id":3}\n')
+        self.assertEqual(result["rows"], [{"n": 3}])
+        result, _ = self.invoke("sample", "-", "--format", "json", "--n", "2", stdin='[{"id":1},{"id":2}]')
+        self.assertEqual(result["rows"], [{"id": 1}, {"id": 2}])
+
+    def test_stdin_missing_format_and_size_limit(self):
+        from lib.common import DataError
+        from lib.source import DataSource
+        result, _ = self.invoke("profile", "-", stdin="id\n1\n", ok=False)
+        self.assertEqual(result["error"]["code"], "invalid_arguments")
+        with self.assertRaises(DataError) as error:
+            DataSource("-", fmt="csv", stdin_bytes=b"x" * (64 * 1024 * 1024 + 1))
+        self.assertEqual(error.exception.code, "resource_limit")
+        source = DataSource("-", fmt="csv", stdin_bytes=b"id\n1\n")
+        self.assertEqual(list(source.rows()), [{"id": "1"}])
+        self.assertEqual(source.path, Path("-"))
+
         from lib.source import json_values
 
         class Chunked(io.StringIO):
@@ -169,6 +351,42 @@ class TestFormats(CliCase):
             with self.subTest(name=name):
                 result, _ = self.invoke("profile", self.write(name, payload), ok=False)
                 self.assertEqual(result["error"]["code"], "encoding_error")
+
+    def test_delimiter_override_semicolon_pipe_and_tab_alias(self):
+        semi = self.write("semi.csv", "id;name;amount\n1;a;10\n2;b;20\n")
+        result, _ = self.invoke("profile", semi, "--delimiter", ";")
+        self.assertEqual(result["column_names"], ["id", "name", "amount"])
+        self.assertEqual(result["row_count"], 2)
+        self.assertEqual(result["columns"][2]["numeric"]["max"], 20)
+        sample, _ = self.invoke("sample", semi, "--delimiter", ";", "--n", "1")
+        self.assertEqual(sample["rows"], [{"id": "1", "name": "a", "amount": "10"}])
+        check, _ = self.invoke("check", semi, "--delimiter", ";", "--rule", "not_null:id")
+        self.assertTrue(check["passed"])
+
+        pipe = self.write("pipe.csv", "id|name|amount\n1|a|10\n2|b|20\n")
+        result, _ = self.invoke("query", pipe, "--delimiter", "|", "--select", "name,amount", "--order-by", "id:asc")
+        self.assertEqual(result["rows"], [{"name": "a", "amount": 10}, {"name": "b", "amount": 20}])
+
+        tabs = self.write("tabs.tsv", "id\tname\n1\ta\n")
+        result, _ = self.invoke("sample", tabs, "--delimiter", "tab", "--n", "10")
+        self.assertEqual(result["rows"], [{"id": "1", "name": "a"}])
+        result, _ = self.invoke("sample", tabs, "--delimiter", "\\t", "--n", "10")
+        self.assertEqual(result["rows"], [{"id": "1", "name": "a"}])
+
+        left = self.write("left-delim.csv", "id;value\n1;a\n")
+        right = self.write("right-delim.csv", "id|value\n1|a\n")
+        result, _ = self.invoke("diff", left, right, "--delimiter-left", ";", "--delimiter-right", "|", "--key", "id")
+        self.assertEqual(result["left_rows"], 1)
+        self.assertEqual(result["right_rows"], 1)
+        self.assertEqual(result["rows_changed_count"], 0)
+
+    def test_invalid_delimiter_is_structured(self):
+        path = self.write("semi.csv", "id;name\n1;a\n")
+        for value in (";;", "ab", ""):
+            with self.subTest(value=value):
+                result, _ = self.invoke("profile", path, "--delimiter", value, ok=False)
+                self.assertEqual(result["error"]["code"], "invalid_arguments")
+                self.assertIn("single character", result["error"]["message"])
 
     def test_csv_does_not_import_duckdb(self):
         from lib.source import DataSource

@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-An offline Agent Skill for profiling local data, running read-only SQL, streaming samples, and grouping multiline error logs. Python >= 3.9; zero third-party runtime or test dependencies.
+An offline Agent Skill for profiling local data, validating rows against rules, detecting PII, running read-only SQL, streaming samples, comparing datasets (including PSI drift), and grouping multiline error logs. Python >= 3.9; zero third-party runtime or test dependencies.
 
 Part of the [easy Agent Skills ecosystem](https://github.com/xinghe-labs/easy-skills-hub). Agent instructions: [SKILL.md](SKILL.md). Full command reference: [COMMANDS.md](references/COMMANDS.md).
 
@@ -20,10 +20,18 @@ The bundled CLI runs directly; no pip install or build step is needed. From this
 python -B scripts/easy-datacheck.py --help
 python -B scripts/easy-datacheck.py doctor --json
 python -B scripts/easy-datacheck.py profile sales.csv --json
+python -B scripts/easy-datacheck.py profile orders.xlsx --sheet Orders --strict-privacy --json
+python -B scripts/easy-datacheck.py check orders.csv --rule "not_null:id" --rule "type:amount:number" --json
+python -B scripts/easy-datacheck.py check orders.xlsx --sheet Orders --rules rules.json --json
+python -B scripts/easy-datacheck.py pii customers.csv --fail-on-pii --json
 python -B scripts/easy-datacheck.py query sales.csv --group-by region --agg count,sum:amount --json
-python -B scripts/easy-datacheck.py diff old.csv new.csv --key id --json
+python -B scripts/easy-datacheck.py query orders.csv --delimiter ";" --select "id,!secret,addr_*" --json
+python -B scripts/easy-datacheck.py query orders.csv --also customers.jsonl --sql "SELECT o.id, c.name FROM data o JOIN data_2 c ON c.id=o.customer_id" --json
+python -B scripts/easy-datacheck.py diff old.csv new.csv --key id --trim --ignore-case --float-tol 0.01 --json
+python -B scripts/easy-datacheck.py diff old.csv new.csv --ignore-columns "updated_at,*_ts" --drift --fail-on-drift moderate --json
 python -B scripts/easy-datacheck.py sample sales.csv --mode random --n 20 --seed 42 --json
 python -B scripts/easy-datacheck.py logs app.log.gz --level ERROR,FATAL --top 10 --json
+python -B scripts/easy-datacheck.py logs - --format log --trace req-123 --top 10 --json
 ```
 
 Use `python3` if your system does not expose `python`. Paths are resolved independently of the script location, so the skill can run from any working directory.
@@ -41,22 +49,26 @@ pipx install .
 
 | Command | What it returns |
 | --- | --- |
-| `profile <path>` | Column types, missing values, distinct/uniqueness counts, numeric statistics (including stddev and p25/p75/p99), string lengths, anomalies, frequent values; SQLite schema, PKs, indexes and optional table profile; log counts and time range |
-| `query <path>` | Read-only SELECT/WITH/EXPLAIN results from SQLite or an in-memory `data` table; parameterized convenience filters (`=`, `!=`, `>`, `>=`, `<`, `<=`, `~`, `!~`) and aggregation (`count`, `sum/avg/min/max/count:col`, `count_distinct:col`); optional `--engine auto|sqlite|duckdb` (duckdb loaded only when needed) |
-| `diff <left> <right>` | Schema/row-count/type/null-rate drift between two datasets; optional `--key` row delta with redacted previews (at most 20 changed columns per row, `changed_columns_truncated` when capped) |
+| `profile <path>` | Column types, missing values, distinct/uniqueness counts, numeric statistics (including stddev, p25/p75/p99, zero/negative counts, `outliers` IQR counts), string lengths, bottom/frequent values, value shapes, suggested roles, anomalies (including `mostly_numeric`); SQLite schema, PKs, indexes and optional table profile; log counts and time range. `--strict-privacy` hides values, numeric ranges and outliers while keeping counts |
+| `check <path>` | Validate rows against `--rules` (JSON file, max 1 MiB) or repeatable `--rule` specs (`not_null`, `unique`, `max_null_rate`, `type`, `min`, `max`, `regex`, `allowed`, `required_columns`, `min_rows`, `max_rows`); `--propose` infers a starter rule list; exits `0` on pass, `1` on rule failures, `2` on errors |
+| `pii <path>` | Detect Luhn-valid cards, IBAN (MOD-97), CN ID (MOD 11-2), email, phone, SSN and IPv4 in tabular cells or log lines; masks examples and flags PII-named columns; `--max-examples 0-5`, `--strict-privacy`, and `--fail-on-pii` (exit `1` when PII is found) |
+| `query <path>` | Read-only SELECT/WITH/EXPLAIN results from SQLite or an in-memory `data` table; parameterized convenience filters (`=`, `!=`, `>`, `>=`, `<`, `<=`, `~`, `!~`) and aggregation (`count`, `sum/avg/min/max/count:col`, `count_distinct:col`); `--select` supports `!exclusions` and `*`/`?` globs; `--also` mounts `data_2`, `data_3`, ... for cross-file JOINs (requires `--sql`); `--delimiter` overrides CSV/TSV separators; optional `--engine auto|sqlite|duckdb` |
+| `diff <left> <right>` | Schema/row-count/type/null-rate drift between two datasets; optional `--key` row delta with redacted previews (at most 20 changed columns per row, `changed_columns_truncated` when capped); `--trim`, `--ignore-case`, `--float-tol` relax value comparisons; `--delimiter-left`/`--delimiter-right` set input separators; `--ignore-columns` (names or `fnmatch` globs) excludes columns from keyed comparisons and drift; `--drift` computes PSI/category drift, `--fail-on-drift` (any/moderate/major) exits `1` at or above the threshold |
 | `sample <path>` | Streaming head, ring-buffer tail, seeded reservoir random, or equal-allocation stratified samples |
-| `logs <path>` | Severity breakdown and normalized Python/Node/Java/Go stack clusters, including Go slash/CLF timestamps and single-line JSON logs; `--also` scans rotated shards; secrets redacted by default |
+| `logs <path>` | Severity breakdown and normalized Python/Node/Java/Go stack clusters, including Go slash/CLF timestamps and single-line JSON logs; `logs -` reads bounded stdin, access-log status codes map to severity, `first_error`/Java `root_cause` summarize failures, `--trace` adds a cross-severity timeline, `--also` scans rotated shards; secrets redacted by default |
 | `doctor` | Runtime health |
 
-Inputs: CSV, TSV, JSONL/NDJSON, JSON arrays/objects, SQLite/DB, LOG/TXT, and Parquet, including `.gz` variants (`.parquet` requires the optional `duckdb` package). Text encoding detection probes the first 64 KiB for UTF-8 BOM, UTF-16 BOM or GB18030 (including GBK). Later decoding failures are reported explicitly. Nested JSON values are rendered as JSON text; scalar array/JSONL elements use a `value` column.
+Inputs: CSV, TSV, JSONL/NDJSON, JSON arrays/objects, SQLite/DB, LOG/TXT, XLSX, and Parquet, including `.gz` variants (`.parquet` requires the optional `duckdb` package). `--delimiter` overrides CSV/TSV separators with one character, `tab` or `\t` (`diff` uses `--delimiter-left`/`--delimiter-right`). XLSX is read with a stdlib-only ZIP/XML reader and a 64 MiB decompressed XML entry cap; use `--sheet` (or `--sheet-left`/`--sheet-right` for `diff`) to choose a worksheet. Text encoding detection probes the first 64 KiB for UTF-8 BOM, UTF-16 BOM or GB18030 (including GBK). Later decoding failures are reported explicitly. Nested JSON values are rendered as JSON text; scalar array/JSONL elements use a `value` column.
 
 ## Bounded and read-only
 
-Every result is UTF-8 JSON; `--json` makes this contract explicit. Errors also produce JSON with `ok:false`, diagnostics on stderr, and exit status 2. Help exits 0. Sources are never edited. Queries are protected by a SQL authorizer, `PRAGMA query_only = ON` and, for SQLite files, `mode=ro`.
+Every result is UTF-8 JSON; `--json` makes this contract explicit. Errors also produce JSON with `ok:false`, diagnostics on stderr, and exit status 2. Help exits 0. `check` additionally exits `1` when at least one rule fails: stdout keeps `ok:true` and `passed:false` with per-rule evidence, and stderr stays empty. `pii --fail-on-pii` and `diff --fail-on-drift` follow the same convention: exit `1` on findings/drift, `ok:true` on stdout, empty stderr. Sources are never edited. Queries are protected by a SQL authorizer, `PRAGMA query_only = ON` and, for SQLite files, `mode=ro`.
 
 Defaults: 20,000 output characters, 200 characters per string, 50 returned query rows/schema entries, 100,000 profiled rows and 100,000 imported query rows. `--max-chars` caps the entire JSON response including its newline; the serializer always keeps it valid. Check truncation and approximation flags before drawing conclusions. Quantiles use a bounded reservoir above 4,096 numeric values; distinct counts cap at 2,048 values. More limits and exact semantics are in [COMMANDS.md](references/COMMANDS.md).
 
-File queries fail when their import exceeds 100,000 rows (configurable up to 1,000,000) or an estimated 64 MiB. For larger exact queries, use an existing SQLite database. Logs default to scanning at most 1,000,000 lines; `logs --also` applies that shared cap across all shard paths. Profile defaults to 100,000 rows/lines. Sampling traverses the source except in head mode. Stratified samples balance strata and do not estimate population proportions. The DuckDB engine interrupts queries after about 5 seconds, requires UTF-8 CSV/TSV input, and attaches compressed SQLite through a temporary local snapshot.
+File queries fail when their import exceeds 100,000 rows (configurable up to 1,000,000) or an estimated 64 MiB. `query --also` loads every source under one shared row/byte budget into `data`, `data_2`, ... and returns `tables_loaded`; it requires `--sql`. For larger exact queries, use an existing SQLite database. DuckDB mode registers one view per source and rejects formats such as XLSX with `unsupported_operation` (use `--engine sqlite`). Logs default to scanning at most 1,000,000 lines; `logs --also` applies that shared cap across all shard paths. Profile defaults to 100,000 rows/lines. Sampling traverses the source except in head mode. Stratified samples balance strata and do not estimate population proportions. The DuckDB engine interrupts queries after about 5 seconds, requires UTF-8 CSV/TSV input, and attaches compressed SQLite through a temporary local snapshot.
+
+`check` scans at most `--max-scan-rows` (default 100,000) and marks `truncated:true` when another valid row exists beyond the cap; rule verdicts then describe the scanned scope. `unique` keeps SHA-256 digests under a 32 MiB budget and fails with `resource_limit` when exceeded. Failing examples are bounded by `--max-examples` (0–5, default 3). `--max-examples 0` or `--strict-privacy` suppresses values with `examples: []` and `examples_suppressed:true`; secret-named columns stay `[REDACTED]`.
 
 Secret redaction is enabled in normal outputs and errors. `logs --no-redact` deliberately exposes original log samples; obtain authorization before using it. Pattern matching does not guarantee removal of every possible secret. Redaction and output truncation do not change SQL calculations.
 

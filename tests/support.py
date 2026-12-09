@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 CLI = ROOT / "scripts" / "easy-datacheck.py"
@@ -35,21 +36,28 @@ class CliCase(unittest.TestCase):
             stream.write(path.read_bytes())
         return target
 
-    def invoke(self, *arguments, ok=True):
+    def invoke(self, *arguments, ok=True, stdin=None):
         env = dict(os.environ, PYTHONIOENCODING="ascii", TMPDIR=str(self.directory),
                    TEMP=str(self.directory), TMP=str(self.directory))
-        run = subprocess.run([sys.executable, "-B", str(CLI), *map(str, arguments)],
-                             cwd=self.directory, capture_output=True, encoding="utf-8",
-                             env=env, timeout=15)
-        self.assertEqual(run.returncode, 0 if ok else 2, run.stderr + "\n" + run.stdout)
+        command = [sys.executable, "-B", str(CLI), *map(str, arguments)]
+        if isinstance(stdin, bytes):
+            run = subprocess.run(command, cwd=self.directory, capture_output=True,
+                                 input=stdin, env=env, timeout=30)
+            stdout = run.stdout.decode("utf-8", "replace")
+            stderr = run.stderr.decode("utf-8", "replace")
+        else:
+            run = subprocess.run(command, cwd=self.directory, capture_output=True, encoding="utf-8",
+                                 input=stdin, env=env, timeout=15)
+            stdout, stderr = run.stdout, run.stderr
+        self.assertEqual(run.returncode, 0 if ok else 2, stderr + "\n" + stdout)
         try:
-            payload = json.loads(run.stdout)
+            payload = json.loads(stdout)
         except ValueError:
-            self.fail("Expected clean JSON, got: " + repr(run.stdout))
+            self.fail("Expected clean JSON, got: " + repr(stdout))
         self.assertEqual(payload["ok"], ok)
         if ok:
-            self.assertEqual(run.stderr, "")
-        return payload, run
+            self.assertEqual(stderr, "")
+        return payload, SimpleNamespace(stdout=stdout, stderr=stderr)
 
     def database(self, name="fixture.db"):
         path = self.directory / name

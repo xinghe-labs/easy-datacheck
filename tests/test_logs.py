@@ -190,3 +190,73 @@ class TestLogs(CliCase):
         self.assertEqual(result["event_count"], 2)
         result, _ = self.invoke("logs", first, "--also", self.write("data.csv", "id\n1\n"), ok=False)
         self.assertEqual(result["error"]["code"], "unsupported_operation")
+
+    def test_logs_reads_bounded_stdin(self):
+        result, _ = self.invoke("logs", "-", stdin="2026-01-01T00:00:01Z ERROR stdin failure\n")
+        self.assertEqual(result["path"], "-")
+        self.assertEqual(result["event_count"], 1)
+        self.assertEqual(result["severity_counts"], {"ERROR": 1})
+        self.assertEqual(result["groups"][0]["count"], 1)
+        self.assertEqual(result["first_error"]["severity"], "ERROR")
+
+    def test_nginx_access_status_levels(self):
+        text = ('127.0.0.1 - - [09/Dec/2026:12:00:00 +0800] "GET /a HTTP/1.1" 502 123\n'
+                '127.0.0.1 - - [09/Dec/2026:12:00:01 +0800] "GET /b HTTP/1.1" 404 12\n'
+                '127.0.0.1 - - [09/Dec/2026:12:00:02 +0800] "GET /c HTTP/1.1" 200 34\n')
+        path = self.write("nginx.log", text)
+        result, _ = self.invoke("logs", path, "--level", "INFO,WARN,ERROR")
+        self.assertEqual(result["severity_counts"], {"ERROR": 1, "WARN": 1, "INFO": 1})
+        result, _ = self.invoke("logs", path)
+        self.assertEqual(result["matched_events"], 1)
+        self.assertEqual(result["groups"][0]["severity"], "ERROR")
+
+    def test_first_error_prefers_earliest_timestamped_error(self):
+        text = ("2026-01-01T00:00:01Z ERROR earliest failure\n"
+                "2026-01-01T00:00:02Z ERROR repeated failure\n"
+                "2026-01-01T00:00:03Z ERROR repeated failure\n"
+                "2026-01-01T00:00:04Z ERROR repeated failure\n")
+        result, _ = self.invoke("logs", self.write("first-error.log", text))
+        self.assertEqual(result["first_error"]["time"], "2026-01-01T00:00:01Z")
+        self.assertEqual(result["first_error"]["severity"], "ERROR")
+        self.assertIn("earliest failure", result["first_error"]["sample"])
+        self.assertFalse(result["first_error"]["sample_truncated"])
+
+    def test_java_caused_by_root_cause_is_reported(self):
+        text = ("2026-01-01 00:00:01 ERROR request failed\n"
+                "java.lang.RuntimeException: request 12 failed\n"
+                "\tat app.Main.main(Main.java:12)\n"
+                "Caused by: java.io.IOException: refused at 127.0.0.1\n"
+                "\tat app.Client.open(Client.java:8)\n")
+        result, _ = self.invoke("logs", self.write("root-cause.log", text), "--cell-chars", "4096")
+        group = result["groups"][0]
+        self.assertIn("java.io.IOException", group["root_cause"])
+        self.assertNotIn("127.0.0.1", group["root_cause"])
+        plain, _ = self.invoke("logs", self.write("plain.log", "2026-01-01T00:00:01Z ERROR plain\n"))
+        self.assertNotIn("root_cause", plain["groups"][0])
+
+    def test_trace_collects_full_cross_severity_timeline_with_redaction(self):
+        records = [
+            {"level": "error", "ts": "2026-01-01T00:00:03Z", "msg": "failed token=supersecret", "request_id": "req-123"},
+            {"level": "info", "ts": "2026-01-01T00:00:01Z", "msg": "started", "request_id": "req-123"},
+            {"level": "warn", "ts": "2026-01-01T00:00:02Z", "msg": "slow token=othersecret", "request_id": "req-123"},
+            {"level": "error", "ts": "2026-01-01T00:00:00Z", "msg": "decoy", "request_id": "req-999"},
+        ]
+        path = self.write("trace.log", "".join(json.dumps(record) + "\n" for record in records))
+        result, run = self.invoke("logs", path, "--trace", "req-123", "--cell-chars", "4096")
+        self.assertEqual(result["trace_id"], "req-123")
+        timeline = result["trace_timeline"]
+        self.assertEqual([item["severity"] for item in timeline], ["INFO", "WARN", "ERROR"])
+        self.assertEqual([item["time"] for item in timeline],
+                         ["2026-01-01T00:00:01Z", "2026-01-01T00:00:02Z", "2026-01-01T00:00:03Z"])
+        self.assertNotIn("supersecret", run.stdout)
+        self.assertNotIn("othersecret", run.stdout)
+        self.assertIn("[REDACTED]", run.stdout)
+        plain, _ = self.invoke("logs", self.write("plain-trace.log",
+                                                  "2026-01-01T00:00:01Z INFO [req-123] started\n"
+                                                  "2026-01-01T00:00:02Z ERROR [req-123] failed\n"), "--trace", "req-123")
+        self.assertEqual([item["severity"] for item in plain["trace_timeline"]], ["INFO", "ERROR"])
+
+    def test_fractional_timestamp_widths_normalize_consistently(self):
+        from lib.common import timestamp
+        self.assertEqual(timestamp("2026-01-01T00:00:00.1Z"), "2026-01-01T00:00:00.100000Z")
+        self.assertEqual(timestamp("2026-01-01T00:00:00.1234567Z"), "2026-01-01T00:00:00.123456Z")

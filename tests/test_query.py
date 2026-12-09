@@ -326,6 +326,125 @@ class TestQuery(CliCase):
         self.assertEqual(result['error']['code'], 'encoding_error')
         self.assertIn('gb18030', result['error']['message'])
 
+    def test_also_join_across_csv_jsonl_and_xlsx(self):
+        from test_formats import xlsx_bytes
+        main = self.write("orders.csv", "id,customer,total\n1,a,10\n2,b,20\n3,c,30\n")
+        extra = self.write("scores.jsonl", '{"id":1,"score":7}\n{"id":2,"score":9}\n{"id":3,"score":11}\n')
+        sheet = "".join((
+            '<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c>'
+            '<c r="B1" t="inlineStr"><is><t>region</t></is></c></row>',
+            '<row r="2"><c r="A2"><v>1</v></c><c r="B2" t="inlineStr"><is><t>East</t></is></c></row>',
+            '<row r="3"><c r="A3"><v>2</v></c><c r="B3" t="inlineStr"><is><t>West</t></is></c></row>',
+        ))
+        book = self.write("regions.xlsx", xlsx_bytes((("Regions", sheet),)))
+        sql = ("SELECT o.id, o.total, s.score, r.region FROM data o "
+               "JOIN data_2 s ON s.id = o.id LEFT JOIN data_3 r ON r.id = o.id ORDER BY o.id")
+        result, _ = self.invoke("query", main, "--also", extra, "--also", book, "--sql", sql)
+        self.assertEqual(result["rows"], [
+            {"id": 1, "total": 10, "score": 7, "region": "East"},
+            {"id": 2, "total": 20, "score": 9, "region": "West"},
+            {"id": 3, "total": 30, "score": 11, "region": None},
+        ])
+        self.assertEqual(result["tables_loaded"], {"data": 3, "data_2": 3, "data_3": 2})
+        self.assertEqual(result["loaded_rows"], 8)
+        self.assertEqual(result["engine_used"], "sqlite")
+        self.assertEqual(result["format"], "csv")
+
+    def test_also_requires_sql_and_single_file_unchanged(self):
+        extra = self.write("extra.csv", "id,v\n1,x\n")
+        result, _ = self.invoke("query", self.csv, "--also", extra, "--agg", "count", ok=False)
+        self.assertEqual(result["error"]["code"], "conflicting_options")
+        self.assertIn("--sql", result["error"]["message"])
+        result, _ = self.invoke("query", self.csv, "--agg", "count")
+        self.assertNotIn("tables_loaded", result)
+        self.assertEqual(result["loaded_rows"], 4)
+
+    def test_also_shares_row_and_memory_budget(self):
+        from lib.query import query as run_query
+        extra = self.write("extra.csv", "id,v\n1,x\n2,y\n")
+        args = SimpleNamespace(sql="SELECT 1 AS n", also=[str(extra)], engine="auto", max_load_rows=3,
+                               limit=10, cell_chars=200, where=None, select=None, group_by=None,
+                               agg=None, order_by=None, table=None)
+        with self.assertRaises(DataError) as error:
+            run_query(DataSource(self.csv), args)
+        self.assertEqual(error.exception.code, "resource_limit")
+        self.assertIn("--max-load-rows", error.exception.args[0])
+        args.max_load_rows = 100
+        with patch("lib.query.LOAD_BYTES", 10):
+            with self.assertRaises(DataError) as error:
+                run_query(DataSource(self.csv), args)
+        self.assertEqual(error.exception.code, "resource_limit")
+        self.assertIn("64 MiB", error.exception.args[0])
+
+    def test_select_exclusions_and_wildcards(self):
+        path = self.write("cols.csv", "id,secret,prefix_a,prefix_b,note\n1,x,10,20,hi\n2,y,30,40,ok\n")
+        result, _ = self.invoke("query", path, "--select", "!secret", "--order-by", "id:asc")
+        self.assertEqual(result["column_names"], ["id", "prefix_a", "prefix_b", "note"])
+        result, _ = self.invoke("query", path, "--select", "id,prefix_*")
+        self.assertEqual(result["column_names"], ["id", "prefix_a", "prefix_b"])
+        result, _ = self.invoke("query", path, "--select", "*,!secret,!note")
+        self.assertEqual(result["column_names"], ["id", "prefix_a", "prefix_b"])
+        result, _ = self.invoke("query", path, "--select", "prefix_?")
+        self.assertEqual(result["column_names"], ["prefix_a", "prefix_b"])
+        result, _ = self.invoke("query", path, "--select", "missing_*", ok=False)
+        self.assertEqual(result["error"]["code"], "unknown_column")
+        result, _ = self.invoke("query", path, "--select", "!missing", ok=False)
+        self.assertEqual(result["error"]["code"], "unknown_column")
+        result, _ = self.invoke("query", path, "--select", "*,!id,!secret,!prefix_*,!note", ok=False)
+        self.assertEqual(result["error"]["code"], "invalid_query")
+
+    def test_delimiter_override_in_query(self):
+        path = self.write("semi.csv", "id;name;amount\n1;a;10\n2;b;20\n")
+        result, _ = self.invoke("query", path, "--delimiter", ";", "--select", "name,amount", "--order-by", "amount:desc", "--limit", "1")
+        self.assertEqual(result["rows"], [{"name": "b", "amount": 20}])
+        result, _ = self.invoke("query", path, "--delimiter", "tab", "--select", "name", ok=False)
+        self.assertEqual(result["error"]["code"], "unknown_column")
+
+    def test_also_duckdb_rejects_unsupported_format_and_registers_views(self):
+        from test_formats import xlsx_bytes
+        book = self.write("book.xlsx", xlsx_bytes((("S", '<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c></row>'),)))
+        class RejectConn:
+            def execute(self, sql, params=None):
+                return SimpleNamespace(description=[])
+            def close(self):
+                pass
+        with patch("lib.query.importlib.import_module", return_value=SimpleNamespace(connect=lambda path: RejectConn())):
+            code, result, _ = self._run_main("query", str(self.csv), "--also", str(book), "--engine", "duckdb", "--sql", "SELECT 1 AS n")
+        self.assertEqual(code, 2)
+        self.assertEqual(result["error"]["code"], "unsupported_operation")
+        self.assertIn("--engine sqlite", result["error"]["message"])
+
+        extra = self.write("extra.jsonl", '{"id":1}\n')
+        statements = []
+
+        class Cursor:
+            description = [("n", None)]
+            def __init__(self):
+                self.batches = [[(2,)], []]
+            def fetchmany(self, n):
+                return self.batches.pop(0) if self.batches else []
+
+        class FakeConn:
+            def execute(self, sql, params=None):
+                statements.append(sql)
+                if "LIMIT 0" in sql:
+                    return SimpleNamespace(description=[("id", None)])
+                if sql.startswith("CREATE VIEW") or sql.startswith("PRAGMA"):
+                    return SimpleNamespace(description=[])
+                return Cursor()
+            def close(self):
+                pass
+
+        fake = SimpleNamespace(connect=lambda path: FakeConn())
+        with patch("lib.query.importlib.import_module", return_value=fake):
+            code, result, _ = self._run_main("query", str(self.csv), "--also", str(extra), "--engine", "duckdb",
+                                             "--sql", "SELECT count(*) AS n FROM data JOIN data_2 USING (id)")
+        self.assertEqual(code, 0)
+        self.assertEqual(result["rows"], [{"n": 2}])
+        self.assertTrue(any(sql.startswith('CREATE VIEW data ') for sql in statements))
+        self.assertTrue(any(sql.startswith('CREATE VIEW data_2 ') for sql in statements))
+        self.assertEqual(result["tables_loaded"], {"data": str(self.csv), "data_2": str(extra)})
+
     def test_duckdb_sqlite_gz_attaches_extracted_snapshot(self):
         from lib.query import _query_duckdb
         database = self.database()
@@ -487,3 +606,19 @@ class TestQuery(CliCase):
                 self.assertEqual(result['error']['code'], 'encoding_error')
                 self.assertIn('DuckDB ' + label + ' reader requires UTF-8', result['error']['message'])
                 self.assertIn('--engine sqlite', result['error']['message'])
+
+    def test_sqlite_warning_is_handled_as_sql_error(self):
+        with closing(sqlite3.connect(':memory:')) as connection:
+            class WarningConnection:
+                def setlimit(self, *args):
+                    pass
+                def set_authorizer(self, callback):
+                    pass
+                def set_progress_handler(self, *args):
+                    pass
+                def execute(self, sql, params=()):
+                    raise sqlite3.Warning('You can only execute one statement at a time.')
+            from lib.common import DataError
+            with self.assertRaises(DataError) as ctx:
+                execute_readonly(WarningConnection(), 'SELECT 1; SELECT 2', [], 10)
+            self.assertEqual(ctx.exception.code, 'sql_error')

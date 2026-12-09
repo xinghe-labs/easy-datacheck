@@ -1,10 +1,94 @@
 from support import CliCase
 import math
 
+from lib.common import value_shape
 from lib.profile import ColumnStats, DISTINCT_CAP, NUMERIC_SAMPLE
 
 
 class TestProfile(CliCase):
+    def test_value_shape_masks_structure(self):
+        self.assertEqual(value_shape("ORD-1042"), "AAA-9999")
+        self.assertEqual(value_shape("2026-01-01"), "9999-99-99")
+        self.assertEqual(value_shape("a_b.c/d@e:f"), "a_a.a/a@a:a")
+        self.assertEqual(value_shape("  "), "")
+        self.assertEqual(value_shape(""), "")
+        self.assertEqual(value_shape("中文"), "**")
+        self.assertEqual(len(value_shape("x" * 100)), 40)
+
+    def test_bottom_values_zero_negative_and_shapes(self):
+        path = self.write(
+            "distribution.csv",
+            "n,code,when\n-2,ORD-1042,2026-01-01\n0,ORD-2000,2026-02-03\n0,ORD-1042,2026-01-01\n"
+            "3,ABC-1,2026-02-03\n-1,ORD-1042,2026-01-01\n",
+        )
+        result, _ = self.invoke("profile", path, "--top-k", "2")
+        columns = {column["name"]: column for column in result["columns"]}
+        self.assertEqual([item["value"] for item in columns["code"]["bottom_values"]],
+                         ["ABC-1", "ORD-2000"])
+        self.assertTrue(columns["code"]["bottom_values_exact"])
+        self.assertEqual(columns["n"]["numeric"]["zero_count"], 2)
+        self.assertEqual(columns["n"]["numeric"]["negative_count"], 2)
+        self.assertEqual(columns["code"]["top_shapes"], [{"shape": "AAA-9999", "count": 4},
+                                                          {"shape": "AAA-9", "count": 1}])
+        self.assertEqual(columns["when"]["top_shapes"], [{"shape": "9999-99-99", "count": 5}])
+        self.assertNotIn("top_shapes", columns["n"])
+
+    def test_bottom_values_exact_flag_tracks_frequency_approximation(self):
+        column = ColumnStats("v")
+        for index in range(300):
+            column.add("v" + str(index))
+        result = column.result(300, 3)
+        self.assertTrue(result["top_values_approximate"])
+        self.assertFalse(result["bottom_values_exact"])
+        self.assertEqual(len(result["bottom_values"]), 3)
+
+    def test_suggested_roles_are_deterministic(self):
+        def role(*values):
+            column = ColumnStats("x")
+            for value in values:
+                column.add(value)
+            return column.result(len(values), 5)["suggested_role"]
+
+        self.assertEqual(role(), "empty")
+        self.assertEqual(role("true", "false"), "boolean")
+        self.assertEqual(role("2026-01-01", "2026-01-02"), "temporal")
+        self.assertEqual(role("1", "2", "3"), "identifier")
+        self.assertEqual(role("10", "10", "20"), "metric")
+        self.assertEqual(role("1.5", "2.5"), "metric")
+        self.assertEqual(role("a", "b", "a"), "dimension")
+        self.assertEqual(role(*["note" + str(index) for index in range(60)] + ["note0"]), "text")
+        self.assertEqual(role("1", "x"), "mixed")
+
+    def test_secret_columns_redact_bottom_values_and_shapes(self):
+        path = self.write("secret-bottom.csv", "password\nsecret1\nsecret2\n")
+        result, run = self.invoke("profile", path)
+        column = result["columns"][0]
+        self.assertTrue(all(item["value"] == "[REDACTED]" for item in column["bottom_values"]))
+        self.assertEqual(column["top_shapes"][0]["shape"], "[REDACTED]")
+        self.assertNotIn("numeric", column)
+        self.assertNotIn("secret1", run.stdout)
+
+    def test_strict_privacy_hides_values_and_numeric_ranges(self):
+        path = self.write(
+            "strict.csv",
+            "value,code,password\n10,ORD-1042,secret1\n20,ORD-2000,secret2\n-5,ABC-1,secret3\n",
+        )
+        result, run = self.invoke("profile", path, "--strict-privacy")
+        self.assertTrue(result["strict_privacy"])
+        columns = {column["name"]: column for column in result["columns"]}
+        self.assertEqual(columns["value"]["numeric"], {"count": 3, "strict_privacy": True})
+        self.assertNotIn("min", columns["value"]["numeric"])
+        self.assertNotIn("zero_count", columns["value"]["numeric"])
+        self.assertNotIn("negative_count", columns["value"]["numeric"])
+        for name in ("value", "code", "password"):
+            self.assertTrue(all(item["value"] == "[STRICT_PRIVACY]" for item in columns[name]["top_values"]))
+            self.assertTrue(all(item["value"] == "[STRICT_PRIVACY]" for item in columns[name]["bottom_values"]))
+        self.assertEqual(columns["code"]["top_shapes"][0], {"shape": "AAA-9999", "count": 2})
+        self.assertEqual(columns["password"]["top_shapes"][0]["shape"], "[REDACTED]")
+        self.assertEqual(columns["password"]["string_length"], {"redacted": True})
+        self.assertNotIn("secret1", run.stdout)
+        self.assertNotIn("ORD-1042", run.stdout)
+
     def test_types_nulls_numeric_statistics_and_anomalies(self):
         path = self.write("types.csv", "integer,decimal,flag,date,empty,mixed\n1,1.5,true,2026-01-01,,1\n2,2,false,2026-01-02,null,no\n3,3.5,true,2026-01-03,,\n")
         result, _ = self.invoke("profile", path, "--top-k", "2")
@@ -86,6 +170,31 @@ class TestProfile(CliCase):
         self.assertNotIn("123456789", run.stdout)
         self.assertNotIn("supersecretkey", run.stdout)
         self.assertEqual(result["columns"][0]["numeric"], {"count": 1, "redacted": True})
+
+    def test_numeric_outliers_iqr_and_extreme(self):
+        column = ColumnStats("n")
+        for value in (1, 2, 3, 4, 5, 6, 15, 100):
+            column.add(value)
+        result = column.result(8, 5)
+        self.assertEqual(result["numeric"]["outliers"],
+                         {"iqr_1_5_count": 2, "extreme_3_0_count": 1, "sample_size": 8})
+
+    def test_outliers_omitted_when_iqr_is_zero(self):
+        column = ColumnStats("n")
+        for value in (1, 1, 1, 1, 1, 1):
+            column.add(value)
+        result = column.result(6, 5)
+        self.assertNotIn("outliers", result["numeric"])
+
+    def test_mostly_numeric_anomaly(self):
+        rows = "".join("%d,%d\n" % (index, index) for index in range(1, 9))
+        path = self.write("mostly.csv", "mostly,borderline\n" + rows + "9,\nx,x\n")
+        result, _ = self.invoke("profile", path)
+        columns = {column["name"]: column for column in result["columns"]}
+        self.assertEqual(columns["mostly"]["type"], "mixed")
+        self.assertIn("mostly_numeric", columns["mostly"]["anomalies"])
+        self.assertIn("mixed_types", columns["mostly"]["anomalies"])
+        self.assertNotIn("mostly_numeric", columns["borderline"]["anomalies"])
 
     def test_scan_limit_and_exact_boundary(self):
         path = self.write("scan.csv", "a\n1\n2\n3\n")

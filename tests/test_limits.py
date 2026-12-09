@@ -31,7 +31,7 @@ class TestLimits(CliCase):
         import subprocess
         import sys
         from support import CLI
-        for name in ("doctor", "profile", "query", "diff", "sample", "logs"):
+        for name in ("doctor", "profile", "query", "diff", "sample", "logs", "check", "pii"):
             run = subprocess.run([sys.executable, "-B", str(CLI), name, "--help"], capture_output=True, encoding="utf-8", timeout=10)
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertIn("--json", run.stdout)
@@ -66,6 +66,22 @@ class TestLimits(CliCase):
             self.assertEqual(list(source.rows()), [{"a": 1}])
             self.assertEqual(source.malformed_rows, 1)
 
+    def test_xlsx_entry_size_limit_is_enforced(self):
+        from lib.common import DataError
+        from lib.source import DataSource
+        import io
+        import zipfile
+
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>')
+            archive.writestr("xl/worksheets/sheet1.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>')
+        path = self.write("limit.xlsx", buffer.getvalue())
+        with patch("lib.source.XLSX_ENTRY_LIMIT", 16):
+            with self.assertRaises(DataError) as error:
+                list(DataSource(path).rows())
+            self.assertEqual(error.exception.code, "resource_limit")
+
     def test_large_column_count_is_rejected(self):
         path = self.write("wide.json", json.dumps({"c" + str(i): i for i in range(257)}))
         result, _ = self.invoke("profile", path, ok=False)
@@ -77,8 +93,8 @@ class TestLimits(CliCase):
         self.assertEqual(sorted(result["rows"][0].values()), [1, 2])
 
     def test_python39_syntax_and_no_external_imports(self):
-        allowed = {"argparse", "codecs", "collections", "contextlib", "csv", "datetime", "gzip", "hashlib", "io", "json",
-                   "importlib", "ipaddress", "lib", "math", "pathlib", "platform", "random", "re", "sqlite3", "sys", "tempfile", "threading", "time", "__future__"}
+        allowed = {"argparse", "codecs", "collections", "contextlib", "csv", "datetime", "fnmatch", "gzip", "hashlib", "io", "json",
+                   "importlib", "ipaddress", "lib", "math", "pathlib", "platform", "random", "re", "sqlite3", "sys", "tempfile", "threading", "time", "xml", "zipfile", "__future__"}
         for path in (ROOT / "scripts").rglob("*.py"):
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 9))
             for node in ast.walk(tree):

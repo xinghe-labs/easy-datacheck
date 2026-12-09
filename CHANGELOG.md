@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.2.0 (Unreleased)
+
+### Added
+- `--delimiter CHAR` for `profile`, `check`, `query` and `sample`, plus `--delimiter-left`/`--delimiter-right` for `diff`. Accepts one character or `tab`/`\t`; CSV/TSV readers and DuckDB `read_csv_auto` use the override; other values raise `invalid_arguments`.
+- `query --also PATH` (repeatable) mounts additional local datasets as `data_2`, `data_3`, ... for read-only SQL JOINs. Requires `--sql`; SQLite loads all sources into one `:memory:` database under a shared `--max-load-rows`/64 MiB budget, DuckDB registers `CREATE VIEW data_N` per source (unsupported formats such as `.xlsx` raise `unsupported_operation` and suggest `--engine sqlite`), and results add `tables_loaded` (row counts for SQLite, paths for DuckDB). Single-file responses are unchanged.
+- `query --select` supports `!col`/`!pattern` exclusions and `*`/`?` wildcards via `fnmatch.fnmatchcase`; positives (exact match before glob) expand in column order, then exclusions subtract without duplicates; unmatched patterns raise `unknown_column`, and an empty result raises `invalid_query`.
+- `logs -` reads bounded stdin (64 MiB) when `--format log` is implied or supplied; Nginx/Apache access-log status codes map 5xx/4xx/1xx–3xx to ERROR/WARN/INFO; results include `first_error`.
+- `logs --trace ID` captures one correlation ID across all severities and adds `trace_id` plus a bounded `trace_timeline`.
+- Java exception groups expose a redacted `root_cause` derived from `Caused by:` chains.
+- `check <path>` rule-validation command. `--rules PATH` reads a JSON list or `{"rules": [...]}` (max 1 MiB); repeatable `--rule SPEC` accepts JSON rule objects or shorthands (`not_null:col`, `unique:col`, `max_null_rate:col:0.05`, `type:col:int|float|number|bool|datetime|string`, `min:col:0`, `max:col:100`, `regex:col:pattern`, `allowed:col:a,b,c`, `required_columns:col1,col2`, `min_rows:1`, `max_rows:1000`). Rules are validated before any row is read (`invalid_rule`); `--max-scan-rows` (default 100000), `--max-examples` (0–5, default 3), `--strict-privacy`, `--table` and `--sheet` apply. Exit codes: `0` pass, `1` rule failures (stdout `ok:true`/`passed:false`, empty stderr), `2` invalid rules or input errors.
+- `check --propose` infers a starter JSON rule list from the dataset profile (`mode: "propose"`, `rule_count`, `rules`).
+- `check` bounds failing examples per rule with `{"row", "value"}` entries, keeps secret-named columns `[REDACTED]`, and suppresses values with `examples_suppressed:true` under `--max-examples 0` or `--strict-privacy`. `unique` keeps SHA-256 digests under a 32 MiB budget (`resource_limit` when exceeded). Aggregate checks `required_columns`/`min_rows`/`max_rows`/`max_null_rate` report `missing_columns`, `scanned_rows`, `null_count`/`null_rate`, `scan_truncated` and a clean `note` when the scan cap makes `max_rows` undecidable.
+- `.xlsx` input via a stdlib-only ZIP/XML reader with a 64 MiB decompressed XML entry cap. `--sheet` selects a worksheet for `profile`/`query`/`sample`/`check`; `diff` uses `--sheet-left`/`--sheet-right`.
+- `profile` additions: `bottom_values`, `bottom_values_exact`, `top_shapes`, `suggested_role`, numeric `zero_count`/`negative_count`, and `--strict-privacy` (hides frequent values and numeric ranges, keeps counts).
+- `--version` prints `easy-datacheck <version>`.
+- `diff --trim`, `--ignore-case` and `--float-tol` normalize whitespace, case and small numeric differences for keyed comparisons.
+- `pii <path>` scans tabular cells or plain log lines for Luhn-valid card numbers, IBAN (MOD-97), CN ID (MOD 11-2), email, phone, SSN and IPv4; examples are masked in place, PII-named columns are flagged even without matches, `--max-examples 0-5`/`--strict-privacy` suppress values, and `--fail-on-pii` exits `1` when `has_pii` is true.
+- `diff --ignore-columns` accepts comma-separated exact names or `fnmatch` glob patterns (for example `updated_at,*_ts`) and excludes matches from keyed row-change comparisons and `distribution_drift`, reporting `ignored_columns`.
+- `diff --drift` computes PSI (`epsilon = 1e-6`) on common columns: numeric columns use up to 10 quantile bin edges from a deterministic 4,096-value left reservoir, categorical columns compare probability distributions over the category union, and results add `drift_severity`, `drift_detected` and `distribution_drift` (sorted by `-psi`, with bounded `new_categories`/`removed_categories`; secret-named columns use hashed buckets and redact category names). `diff --fail-on-drift any|moderate|major` implies `--drift` and exits `1` at or above the threshold.
+- `profile` numeric results add `outliers` (`iqr_1_5_count`, `extreme_3_0_count`, `sample_size`) when the IQR is positive, and mixed columns whose non-null values are at least 90% numeric gain the `mostly_numeric` anomaly.
+
+### Changed
+- Docs updated for all Milestone 1–3 features (`SKILL.md`, READMEs, `references/*.md`): `logs -`/status levels/`first_error`/`root_cause`/`--trace`, `check --propose`, `--version`, `diff --trim`/`--ignore-case`/`--float-tol`, `--delimiter`, `query --also`, and `--select` exclusions/wildcards.
+- `tests/test_limits.py` includes `check` in the subcommand `--help` sweep and allows `fnmatch` in the stdlib import check.
+- `SKILL.md` `Translator` guidance now specifies a four-part response pattern: overview & scope -> key findings & anomalies -> supporting counts/evidence -> recommended next step.
+- Tests added: `tests/test_check.py` (rules files, shorthands, JSON rules, exit codes, redacted/suppressed examples, XLSX sheets, `unique` memory budget), delimiter overrides in `tests/test_formats.py`, and `--also` JOINs/budgets plus `--select` patterns in `tests/test_query.py`; `tests/test_pii.py` (validators, masking, exit codes), `tests/test_profile.py` (IQR/extreme outliers, `mostly_numeric`), and `tests/test_diff.py` (`--ignore-columns` globs, numeric/categorical PSI, `--fail-on-drift` exit codes).
+
 ## v0.1.0 (2026-12-09)
 
 ### Added
@@ -17,3 +44,6 @@
 - Packaging no longer installs a generic top-level `scripts` package: the `easy-datacheck` console script maps to `easy_datacheck.cli:main` via `[tool.setuptools.package-dir]`, while `scripts/easy-datacheck.py` and the test suite stay unchanged.
 - Docs updated for `diff` and query engine/parquet behavior (`SKILL.md`, READMEs, command references).
 - Docs updated for UTF-16 BOM/Parquet inputs, new profile fields/anomalies, `count_distinct`/`~`/`!~` filters, DuckDB timeout/encoding behavior, `changed_columns_truncated`, JSON/Go-CLF log parsing, and `--also` shard scanning (`SKILL.md`, READMEs, command references).
+
+### Fixed
+- Python 3.9 compatibility: normalize ISO fractional seconds to 6 digits before `datetime.fromisoformat`, catch `sqlite3.Warning` alongside `sqlite3.Error`, and run Python 3.9 Linux CI on `ubuntu-24.04`.

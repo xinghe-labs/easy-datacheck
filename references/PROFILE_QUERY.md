@@ -1,4 +1,4 @@
-# easy-datacheck profile and query reference
+# easy-datacheck profile, query, diff, check and pii reference
 
 See [COMMANDS.md](COMMANDS.md) for the common interface, formats and encoding, resource limits, and troubleshooting. Examples run from the skill directory.
 
@@ -7,12 +7,13 @@ See [COMMANDS.md](COMMANDS.md) for the common interface, formats and encoding, r
 ```powershell
 python -B scripts/easy-datacheck.py profile sales.csv --max-scan-rows 100000 --top-k 5 --json
 python -B scripts/easy-datacheck.py profile app.db --table requests --limit 20 --json
+python -B scripts/easy-datacheck.py profile orders.xlsx --sheet Orders --strict-privacy --json
 python -B scripts/easy-datacheck.py profile app.log.gz --json
 ```
 
-`--max-scan-rows` defaults to 100000 (1–10000000); `--top-k` defaults to 5 (1–100). `--table` profiles that SQLite table/view in addition to listing schema. SQLite schema results are capped by `--limit`. Tabular paths can be CSV/TSV/JSONL/JSON or `.parquet` (the latter requires optional `duckdb`).
+`--max-scan-rows` defaults to 100000 (1–10000000); `--top-k` defaults to 5 (1–100). `--table` profiles that SQLite table/view in addition to listing schema. `--sheet` selects an XLSX worksheet (default: first worksheet). `--strict-privacy` replaces frequent values and numeric ranges with placeholders while keeping counts. `--delimiter` overrides the CSV/TSV separator (one character, `tab` or `\t`). SQLite schema results are capped by `--limit`. Tabular paths can be CSV/TSV/JSONL/JSON/XLSX or `.parquet` (the latter requires optional `duckdb`).
 
-Tabular results include `column_names`, `columns`, `scanned_rows`, `row_count`, `row_count_is_exact` and `truncated`. When another valid row exists beyond the scan cap, `row_count` is null and `truncated` is true; at most one valid row of lookahead is used. Malformed counts are for the consumed prefix. Rows beyond the cap do not contribute statistics. An exact count means valid rows; malformed rows are reported separately.
+Tabular results include `column_names`, `columns`, `scanned_rows`, `row_count`, `row_count_is_exact` and `truncated` (XLSX results also include the selected `sheet` and available `sheets`). When another valid row exists beyond the scan cap, `row_count` is null and `truncated` is true; at most one valid row of lookahead is used. Malformed counts are for the consumed prefix. Rows beyond the cap do not contribute statistics. An exact count means valid rows; malformed rows are reported separately.
 
 Column results include:
 
@@ -20,9 +21,13 @@ Column results include:
 - `type_counts`, `null_count`, `null_rate`; high-null anomaly at >= 50%, mixed-types anomaly when incompatible non-null kinds coexist. Top-level anomalies flag malformed rows.
 - `distinct_count` counts non-null typed values, capped at 2048. `distinct_capped:true` means a lower bound, not an exact cardinality. `is_unique` is true only when every non-null value is distinct (null when capped or all-null); `duplicate_count` is the non-null surplus over distinct values (null when capped).
 - `top_values` shows value/count/max_count_error. Up to 256 frequency candidates are kept using Space-Saving replacement. `top_values_approximate:true` means counts can overestimate; true counts lie between `count-max_count_error` and `count` for each retained candidate. Display values are capped at 200 characters internally.
-- `numeric` contains count, min, max, mean, `stddev`, median, `p25`, `p75`, `p95` and `p99` for numeric values only. Min/max/mean/stddev use all scanned numeric values (floating-point arithmetic). Quantiles use a deterministic reservoir of 4096 values; `quantiles_approximate` and `quantile_sample_size` disclose this. Boolean values do not contribute numeric statistics.
+- `bottom_values` lists the least frequent retained values (ascending count, up to `--top-k`). `bottom_values_exact` is false when the frequency summary is approximate; use it only as an estimate in that case.
+- `top_shapes` shows up to min(`--top-k`, 5) structural masks for string/datetime values: uppercase letters become `A`, lowercase `a`, digits `9`, other ASCII is preserved, and the mask is capped at 40 characters. Shapes summarize format without exposing full values.
+- `suggested_role` is a deterministic hint: `empty`, `boolean`, `temporal`, `identifier`, `metric`, `dimension`, `text` or `mixed`. It is a heuristic, not a constraint.
+- `numeric` contains count, min, max, mean, `stddev`, median, `p25`, `p75`, `p95` and `p99` for numeric values only, plus `zero_count` and `negative_count`. Min/max/mean/stddev use all scanned numeric values (floating-point arithmetic). Quantiles use a deterministic reservoir of 4096 values; `quantiles_approximate` and `quantile_sample_size` disclose this. Boolean values do not contribute numeric statistics. With at least 4 numeric samples and `p75 > p25`, `numeric.outliers` adds `iqr_1_5_count` (values outside `p25 - 1.5*IQR` / `p75 + 1.5*IQR`), `extreme_3_0_count` (outside `3*IQR`) and `sample_size`; it is omitted when the IQR is zero.
 - `string_length` (`min`/`max`) describes observed string lengths; for secret-named columns it is `{"redacted": true}`.
-- `anomalies` flags include `constant_value` (single distinct non-null value), `leading_zero_numeric` (numeric-looking text with a leading zero) and `leading_trailing_whitespace` (raw value differs from its trimmed form).
+- `anomalies` flags include `constant_value` (single distinct non-null value), `leading_zero_numeric` (numeric-looking text with a leading zero), `leading_trailing_whitespace` (raw value differs from its trimmed form) and `mostly_numeric` (a mixed-type column whose non-null values are at least 90% int/float).
+- `--strict-privacy` replaces `top_values`/`bottom_values` with `[STRICT_PRIVACY]` and replaces `numeric` with `{"count": n, "strict_privacy": true}` (including `outliers`); type, null, distinct, shape and role summaries remain. Secret-named columns are redacted independently of this flag (`[REDACTED]` values, redacted shapes and string lengths).
 
 SQLite returns `tables` (table/view name, kind, exact row_count, declared column types, null constraints, primary key order and indexes), `table_count` and `tables_truncated`. `--table` adds `table_profile` with the tabular fields above. Schema counts use read-only SELECTs with a query deadline; live databases may change between separate reads. Views can be costly.
 
@@ -40,23 +45,40 @@ python -B scripts/easy-datacheck.py query sales.csv --where "region!~east" --sel
 python -B scripts/easy-datacheck.py query app.sqlite --table requests --where "status=500" --json
 python -B scripts/easy-datacheck.py query app.sqlite --sql "EXPLAIN QUERY PLAN SELECT * FROM requests" --json
 python -B scripts/easy-datacheck.py query data.parquet --engine duckdb --sql "SELECT count(*) AS n FROM data" --json
+python -B scripts/easy-datacheck.py query orders.csv --delimiter ";" --select "id,!secret,addr_*" --json
+python -B scripts/easy-datacheck.py query orders.csv --also customers.jsonl --sql "SELECT o.id, c.name FROM data o JOIN data_2 c ON c.id=o.customer_id ORDER BY o.id" --json
 ```
 
 `--engine auto|sqlite|duckdb` defaults to `auto`. `auto`/default file queries use in-memory SQLite and never import duckdb. `.parquet` selects duckdb in auto mode (or use `--engine duckdb`). If duckdb is unavailable, query fails with `optional_dependency_missing` and install guidance; no packages are auto-installed. When `--engine` is set (or duckdb is used), output includes `engine_used`. The DuckDB engine interrupts a query after about 5 seconds, accepts only UTF-8 CSV/TSV sources (other encodings return `encoding_error`) and attaches `.sqlite.gz` through a temporary local snapshot. Non-`.gz` files are read in place without copying.
 
 Use either `--sql` or convenience flags. `--table` can accompany either form. CSV/TSV/JSONL/JSON files always load into table `data`. SQLite raw SQL uses the database's actual table names and supports joins; no `--table` is required for raw SQL. Convenience queries and sampling auto-select only when exactly one table/view exists; otherwise specify `--table`.
 
+`--delimiter CHAR` overrides the CSV/TSV separator for `query` (one character, or `tab`/`\t`); it is also forwarded to DuckDB `read_csv_auto`.
+
+### Cross-file JOINs with `--also`
+
+`--also PATH` is repeatable and requires `--sql`. Sources are mounted in order as `data` (the positional path), then `data_2`, `data_3`, ... so one statement can JOIN files of different formats:
+
+```powershell
+python -B scripts/easy-datacheck.py query orders.csv --also customers.jsonl --also regions.xlsx --sql "SELECT o.id, c.name, r.region FROM data o JOIN data_2 c ON c.id=o.customer_id LEFT JOIN data_3 r ON r.id=c.region_id" --json
+```
+
+SQLite mode (`auto`/`sqlite`) loads every source into one `:memory:` database and enforces a single shared `--max-load-rows` total row cap and 64 MiB estimated load budget before setting `query_only` and running the read-only authorizer. DuckDB mode (`--engine duckdb`, or `auto` when any source is `.parquet`) registers `CREATE VIEW data_N AS ...` per source and rejects unsupported formats such as `.xlsx` with `unsupported_operation` suggesting `--engine sqlite`. Results add `tables_loaded`: per-table row counts in SQLite mode, or source paths in DuckDB mode. Without `--also` the response is unchanged.
+
 | Flag | Semantics |
 | --- | --- |
 | `--sql TEXT` | One SELECT, WITH ... SELECT, or EXPLAIN QUERY PLAN SELECT/WITH statement |
 | `--where col=val` | Repeatable AND comparisons; operators =, !=, >, >=, <, <=; null uses IS NULL/IS NOT NULL |
 | `--where col~text` | Case-insensitive substring match; `--where col!~text` excludes it. `%` and `_` are matched literally via `ESCAPE '\'` |
-| `--select a,b` | Exact comma-separated column names |
+| `--select a,b` | Comma-separated names, `*`/`?` globs and `!` exclusions; exact names win over globs, column order is preserved |
 | `--group-by a,b` | Grouping keys; selected columns must be grouped |
 | `--agg count,sum:col,avg:col,min:col,max:col` | Also supports count:col and `count_distinct:col`; aliases are count, sum_col, avg_col, min_col, max_col, count_col, count_distinct_col |
 | `--order-by col:desc,other:asc` | Column or aggregate alias; omitted direction is asc |
 | `--limit N` | Hard maximum returned rows, even for raw SQL; default 50 |
-| `--max-load-rows N` | Import ceiling for file inputs; default 100000, maximum 1000000 |
+| `--max-load-rows N` | Import ceiling for file inputs (shared total with `--also`); default 100000, maximum 1000000 |
+| `--also PATH` | Repeatable additional dataset mounted as `data_2`, `data_3`, ...; requires `--sql` |
+
+`--select` resolves each item against observed columns: an exact name matches first, otherwise `fnmatch` globs (`*`, `?`) expand in column order without duplicates. Items prefixed with `!` are exclusions; when every item is an exclusion the selection starts from all columns. An item matching nothing raises `unknown_column`; excluding every column raises `invalid_query`.
 
 Convenience identifiers are checked against observed columns and quoted; values are bound as parameters. `~`/`!~` lowercase the raw value and the column (via `CAST(... AS TEXT)`), bind `%value%` and escape `\`, `%` and `_`. Names containing commas or comparison syntax require raw SQL with quoted identifiers. SQL calculations use the original imported data, before redaction/output clipping. All-null columns are TEXT. Integer/boolean columns use INTEGER, numeric mixtures REAL, others TEXT. Integers outside signed 64-bit range are TEXT to avoid losing their digits. File-query metadata includes `loaded_rows` and `storage_types`. Duplicate SQL output names are assigned unique suffixes.
 
@@ -71,11 +93,60 @@ SQL safety is enforced by statement prefix checks, SQLite's one-statement execut
 ```powershell
 python -B scripts/easy-datacheck.py diff old.csv new.csv --json
 python -B scripts/easy-datacheck.py diff old.db new.db --table-left orders --table-right orders --key id --limit 20 --json
+python -B scripts/easy-datacheck.py diff old.csv new.csv --key id --ignore-columns "updated_at,*_ts" --json
+python -B scripts/easy-datacheck.py diff old.csv new.csv --drift --fail-on-drift moderate --json
 ```
 
-Compares two local datasets (CSV/TSV/JSONL/JSON/SQLite/DB/Parquet; `.gz` supported by normal source rules). SQLite inputs require `--table-left`/`--table-right` when a DB has multiple tables/views. Parquet inputs require the optional `duckdb` package.
+Compares two local datasets (CSV/TSV/JSONL/JSON/SQLite/DB/XLSX/Parquet; `.gz` supported by normal source rules). SQLite inputs require `--table-left`/`--table-right` when a DB has multiple tables/views. XLSX inputs accept `--sheet-left`/`--sheet-right`. Parquet inputs require the optional `duckdb` package. `--delimiter-left`/`--delimiter-right` set per-side CSV/TSV separators.
 
 Output: `left`, `right`, `left_rows`, `right_rows`, `row_count_delta`, `row_counts_exact`, `truncated`, `columns_added`, `columns_removed`, `type_changes` (`[{column,left_type,right_type}]`), `null_rate_changes` (`[{column,left_null_rate,right_null_rate,delta}]`). With `--key <col>` also returns `key_column`, `keys_added`, `keys_removed`, `keys_added_count`, `keys_removed_count`, `rows_changed` (bounded by `--limit`, redacted previews), `rows_changed_count`, duplicate-key counters. Each `rows_changed` entry lists at most 20 column names in `changed_columns`; `changed_columns_truncated:true` means more columns differ than shown.
 
-Flags: `--max-scan-rows` (default 100000), `--limit`, `--max-chars`, `--cell-chars`, `--json`. Scans are bounded; when truncated, counts/rates are scan-scope and `row_counts_exact` is false. Read-only; no source mutation.
+Flags: `--max-scan-rows` (default 100000), `--limit`, `--max-chars`, `--cell-chars`, `--json`. `--trim` ignores leading/trailing whitespace, `--ignore-case` compares strings case-insensitively, and `--float-tol X` treats numeric values within the absolute tolerance as unchanged when `--key` is used. Scans are bounded; when truncated, counts/rates are scan-scope and `row_counts_exact` is false. Read-only; no source mutation.
 
+`--ignore-columns` takes comma-separated exact column names and/or `fnmatch` glob patterns (for example `updated_at,*_ts`). Matches are removed from keyed `rows_changed` comparisons and from drift calculations, and the result adds `ignored_columns`.
+
+`--drift` (implied by `--fail-on-drift`) computes the Population Stability Index across common, non-ignored columns using `epsilon = 1e-6`: numeric columns (both sides `number`) build up to 10 quantile bin edges from a deterministic 4,096-value left reservoir (falling back to categorical when fewer than 2 distinct edges exist); categorical columns (`string`/`bool`/`datetime`, or numeric fallback) compare probability distributions over the union of observed categories. Results add `drift_severity` (`none`/`moderate`/`major`; thresholds `>= 0.1` moderate, `>= 0.25` major), `drift_detected` and `distribution_drift` (non-empty entries sorted by `-psi`, each with `column`, `kind`, `psi`, `severity` and bounded `new_categories`/`removed_categories`; secret-named columns track hashed buckets and omit/redact category names). `--fail-on-drift any|moderate|major` exits `1` when overall severity meets the threshold (`any`/`moderate` = moderate or major, `major` = major), still with `ok:true` on stdout and empty stderr.
+
+## check
+
+```powershell
+python -B scripts/easy-datacheck.py check orders.csv --rule "not_null:id" --rule "unique:id" --rule "type:amount:number" --json
+python -B scripts/easy-datacheck.py check orders.csv --rules rules.json --max-examples 2 --json
+python -B scripts/easy-datacheck.py check book.xlsx --sheet Orders --rule "required_columns:id,amount" --strict-privacy --json
+python -B scripts/easy-datacheck.py check app.sqlite --table users --rule "max_null_rate:email:0.05" --json
+```
+
+`check` streams valid rows with the same readers as `profile`, up to `--max-scan-rows` (default 100000, 1–10000000). `--table` selects a SQLite table/view and `--sheet` an XLSX worksheet; `--delimiter` overrides the CSV/TSV separator. `--propose` profiles the dataset and returns a starter rule list (`mode: "propose"`, `rule_count`, `rules`) instead of checking; combining it with `--rules`/`--rule` raises `conflicting_options`. All rules are validated before the first row is read: invalid JSON, missing fields, invalid regex, invalid thresholds and unknown checks fail with `invalid_rule`; a rules file above 1 MiB fails with `resource_limit`. Specify `--rules` or at least one `--rule`; neither raises `invalid_arguments`.
+
+`--rules PATH` accepts a JSON list of rule objects or `{"rules": [...]}`. `--rule SPEC` is repeatable and accepts a JSON object or shorthand:
+
+| Shorthand | Meaning |
+| --- | --- |
+| `not_null:col` | no null/missing values |
+| `unique:col` | no duplicate non-null typed values |
+| `max_null_rate:col:0.05` | null rate <= threshold (0–1); an empty scan has rate 0 |
+| `type:col:int` / `float` / `number` / `bool` / `datetime` / `string` | non-null kinds must match; `int` is int only, `float` and `number` accept int+float |
+| `min:col:0` / `max:col:100` | all non-null values are numeric and within the bound |
+| `regex:col:pattern` | `re.search` on `str(value)`; the pattern may contain `:` (split at the first two colons) |
+| `allowed:col:a,b,c` | non-null values match an allowed string or numeric equivalent |
+| `required_columns:col1,col2` | every listed column appears in headers/observed keys |
+| `min_rows:1` / `max_rows:1000` | scanned row count within bounds |
+
+Rule objects use `{"check": ..., "column": ...}` (with `name` accepted as an alias for `check`). `allowed` takes `values` (list), `required_columns` takes `columns` (list), `regex` takes `pattern`, and `type`/`min`/`max`/`max_null_rate`/`min_rows`/`max_rows` take `value`.
+
+Output: `passed`, `total_rules`, `passed_rules`, `failed_rules`, `scanned_rows`, `truncated`, `strict_privacy` and `results`. Each result has `index`, `check`, `column`, `parameters`, `passed`, `failed_rows`, `examples` and `examples_suppressed`. Aggregate checks add `missing_columns` (required_columns) or `scanned_rows`/`scan_truncated`/`note` (row bounds); `max_null_rate` adds `null_count`/`null_rate`.
+
+Exit codes: `0` when every rule passes; `1` when at least one rule fails (stdout keeps `ok:true` and `passed:false`, stderr stays empty); `2` for invalid rules, invalid input or runtime errors. Examples are bounded by `--max-examples` (0–5, default 3) and use `{"row": n, "value": ...}` with 1-based scanned rows. `--max-examples 0` or `--strict-privacy` returns `examples: []` with `examples_suppressed:true`; secret-named columns always render `[REDACTED]`. `unique` keeps SHA-256 digests under a 32 MiB budget and raises `resource_limit` when exceeded. `truncated:true` means a valid row exists beyond the scan cap; `required_columns`, `min_rows`, `max_rows`, null-rate and `unique` verdicts are scan-scope.
+
+
+## pii
+
+```powershell
+python -B scripts/easy-datacheck.py pii customers.csv --max-examples 2 --json
+python -B scripts/easy-datacheck.py pii customers.csv --fail-on-pii --json
+python -B scripts/easy-datacheck.py pii app.log.gz --strict-privacy --json
+```
+
+`pii` scans tabular cells or plain `.log`/`.txt` lines (and `-` stdin) up to `--max-scan-rows` (default 100000). Detectors cover Luhn-valid card numbers, IBAN (MOD-97), CN ID (MOD 11-2), email, phone, SSN and IPv4. Column-name heuristics (`email`, `phone`, `id_card`, `credit_card`, `iban`, `ssn`, `ip_address`, ...) also mark `pii_columns` even when no value matches. Examples are masked in place (`a***@example.com`, `****1111`, `***-**-6789`, `192.168.*.*`); `--max-examples` (0-5, default 3) bounds them per type/column and `--strict-privacy` suppresses them. Secret-named columns stay `[REDACTED]`.
+
+Output: `has_pii`, `scanned_rows`, `truncated`, `strict_privacy`, `pii_type_counts`, `pii_columns`, `findings` (bounded at 1000) and `findings_truncated`. `--fail-on-pii` exits `1` when `has_pii` is true, keeping `ok:true` on stdout and stderr empty; otherwise exit `0`, and exit `2` on input/argument errors. `--table`, `--sheet`, `--format` and `--delimiter` select SQLite/XLSX/CSV input like `profile`.

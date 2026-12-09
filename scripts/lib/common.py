@@ -57,6 +57,32 @@ def clipped(value, limit=DEFAULT_CELL):
     return text if len(text) <= limit else text[:max(0, limit - 1)] + "…"
 
 
+def value_shape(text):
+    """Mask a value's structure: letters/digits become A/a/9, other ASCII stays."""
+    if text is None:
+        return ""
+    text = str(text)
+    if not text or not text.strip():
+        return ""
+    result = []
+    for char in text:
+        if char.isspace():
+            result.append(" ")
+        elif "A" <= char <= "Z":
+            result.append("A")
+        elif "a" <= char <= "z":
+            result.append("a")
+        elif "0" <= char <= "9":
+            result.append("9")
+        elif ord(char) < 128:
+            result.append(char)
+        else:
+            result.append("*")
+        if len(result) >= 40:
+            break
+    return "".join(result)[:40]
+
+
 def timestamp(value):
     if not isinstance(value, str):
         return None
@@ -78,6 +104,7 @@ def timestamp(value):
                 date_part, clock = text.split(" ", 1)
                 text = date_part.replace("/", "-") + " " + clock
             text = text.replace(",", ".")
+            text = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1) + "000000")[:6], text)
             if text.endswith("Z"):
                 text = text[:-1] + "+00:00"
             elif re.search(r"[+-]\d{4}$", text):

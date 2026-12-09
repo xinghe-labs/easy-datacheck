@@ -10,9 +10,11 @@ python -B scripts/easy-datacheck.py sample events.jsonl --mode tail --n 20 --jso
 python -B scripts/easy-datacheck.py sample events.jsonl --mode random --n 20 --seed 42 --json
 python -B scripts/easy-datacheck.py sample sales.csv --mode stratified --col region --n 20 --seed 42 --json
 python -B scripts/easy-datacheck.py sample app.db --table requests --n 20 --json
+python -B scripts/easy-datacheck.py sample book.xlsx --sheet People --n 20 --json
+python -B scripts/easy-datacheck.py sample semi.csv --delimiter ";" --n 20 --json
 ```
 
-`--n` defaults to 20 (1–1000), `--mode` to head and `--seed` to 42. `--col` is required for stratified sampling. `--table` selects a SQLite table/view; it is required unless exactly one table/view exists. Parquet inputs require the optional `duckdb` package.
+`--n` defaults to 20 (1–1000), `--mode` to head and `--seed` to 42. `--col` is required for stratified sampling. `--table` selects a SQLite table/view; it is required unless exactly one table/view exists. `--sheet` selects an XLSX worksheet (default: first worksheet). `--delimiter` overrides the CSV/TSV separator (one character, `tab` or `\t`). Parquet inputs require the optional `duckdb` package.
 
 | Mode | Algorithm / interpretation |
 | --- | --- |
@@ -28,9 +30,12 @@ python -B scripts/easy-datacheck.py sample app.db --table requests --n 20 --json
 ```powershell
 python -B scripts/easy-datacheck.py logs app.log --level ERROR,FATAL --grep "timeout|refused" --since 2026-01-01T00:00:00Z --until 2026-01-02T00:00:00Z --top 20 --redact --json
 python -B scripts/easy-datacheck.py logs app.log --also app.1.log --also app.2.log.gz --top 20 --json
+python -B scripts/easy-datacheck.py logs - --format log --trace req-7f3a --top 20 --json
 ```
 
-`--level` defaults to ERROR,FATAL; available levels are TRACE, DEBUG, INFO, WARN, ERROR, FATAL, UNKNOWN. WARNING maps to WARN, CRITICAL to FATAL. `--grep` is a Python regex matched against event lines and the retained event sample. `--since`/`--until` are inclusive ISO bounds. Missing timestamps are excluded when a time bound is specified. Naive timestamps mean UTC; offsets are normalized to UTC. `--top` defaults to 20 and is also capped by `--limit`. `--max-scan-rows` counts physical lines and defaults to 1000000.
+`--level` defaults to ERROR,FATAL; available levels are TRACE, DEBUG, INFO, WARN, ERROR, FATAL, UNKNOWN. WARNING maps to WARN, CRITICAL to FATAL. Nginx/Apache-style access lines (`"GET /path HTTP/1.1" 503 ...`) without an explicit severity map 5xx to ERROR, 4xx to WARN and 1xx–3xx to INFO. `--grep` is a Python regex matched against event lines and the retained event sample. `--since`/`--until` are inclusive ISO bounds. Missing timestamps are excluded when a time bound is specified. Naive timestamps mean UTC; offsets are normalized to UTC. `--top` defaults to 20 and is also capped by `--limit`. `--max-scan-rows` counts physical lines and defaults to 1000000. `logs -` reads bounded stdin (64 MiB cap); `--format log` is implied for `logs -`, and an explicit `--format` overrides it.
+
+Results include `first_error` (earliest error event; falls back to the first untimed error) and, for Java `Caused by:` chains, a redacted `root_cause` on the group. `--trace ID` matches correlation IDs (`request_id`, `req_id`, `trace_id`, `correlation_id`, including JSON fields) or any ID text, broadens the default severity selection to all levels, and adds `trace_id` plus `trace_timeline` (bounded by `--limit`) while keeping cluster output.
 
 `--also PATH` is repeatable and appends rotated `.log`/`.txt` shards (optionally `.gz`) to the scan. Shards stream in the order given and share one `--max-scan-rows` line cap and oversized-line counter, so `scanned_lines`/`line_count` are totals across all files. `extra_paths` lists appended shards only when `--also` is used; `path` remains the primary source. Non-log shards fail with `unsupported_operation`.
 
@@ -43,3 +48,11 @@ Signatures normalize ISO timestamps, UUIDs, hexadecimal addresses, IP addresses,
 ### Redaction
 
 Redaction is on by default; `--redact` is explicit. It covers Bearer credentials, common key/password/token fields, credential-bearing URLs and common provider-key shapes. `--no-redact` exposes original log samples; use only with authorization. Error diagnostics always redact. Pattern-based redaction cannot identify every arbitrary secret.
+
+## Cross-command notes
+
+- `.xlsx` works with `profile`, `query`, `sample`, `diff` and `check`; select a worksheet with `--sheet` (or `--sheet-left`/`--sheet-right` for `diff`). The reader uses only the standard library and caps each decompressed XML entry at 64 MiB.
+- `check` rule specs, `--rules`/`--rule`, `--propose`, `--max-examples`, `--strict-privacy` and exit codes `0`/`1`/`2` are documented in [PROFILE_QUERY.md](PROFILE_QUERY.md#check).
+- `query --also` cross-file JOINs, `query --select` globs/exclusions and `--delimiter` are documented in [PROFILE_QUERY.md](PROFILE_QUERY.md#query).
+- `profile` additions (`bottom_values`, `bottom_values_exact`, `top_shapes`, `suggested_role`, `zero_count`/`negative_count`, `numeric.outliers`, `mostly_numeric`, `--strict-privacy`) are documented in [PROFILE_QUERY.md](PROFILE_QUERY.md#profile).
+- `pii` detection/masking (`--fail-on-pii`, Luhn/IBAN/CN-ID/email/phone/SSN/IPv4) is documented in [PROFILE_QUERY.md](PROFILE_QUERY.md#pii); `diff --ignore-columns`/`--drift`/`--fail-on-drift` are documented in [PROFILE_QUERY.md](PROFILE_QUERY.md#diff).

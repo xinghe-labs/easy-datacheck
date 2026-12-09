@@ -1,19 +1,30 @@
 """Compare two local datasets and summarize schema/value drift."""
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
+import math
+import random
 from contextlib import closing
 
-from .common import DataError, sanitize, typed
+from .common import DataError, is_secret_name, sanitize, typed
 from .source import choose_table, readonly_database
 
 DIFF_BYTES = 64 * 1024 * 1024
+DRIFT_SAMPLE = 4096
+DRIFT_CATEGORIES = 256
+DRIFT_EPSILON = 1e-6
+DRIFT_SEVERITY_RANK = {"none": 0, "moderate": 1, "major": 2}
 
 
-def _value_digest(value):
+def _value_digest(value, trim=False, ignore_case=False):
     if isinstance(value, bytes):
         normalized = {"bytes": value.hex()}
+    elif isinstance(value, str):
+        normalized = value.strip() if trim else value
+        if ignore_case:
+            normalized = normalized.lower()
     elif isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
         normalized = None
     else:
@@ -22,12 +33,72 @@ def _value_digest(value):
     return hashlib.sha256(encoded.encode("utf-8")).digest()[:16]
 
 
-def _row_memory(preview, digests):
+def _numeric_value(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            number = float(value)
+        except (OverflowError, ValueError):
+            return None
+        return number if math.isfinite(number) else None
+    if isinstance(value, str):
+        kind, parsed = typed(value)
+        if kind in ("int", "float"):
+            try:
+                number = float(parsed)
+            except (OverflowError, ValueError):
+                return None
+            return number if math.isfinite(number) else None
+    return None
+
+
+def _row_memory(preview, digests, numerics=None):
     return (len(json.dumps(preview, ensure_ascii=False).encode("utf-8"))
-            + len(preview) * 96 + len(digests) * 64 + 128)
+            + len(preview) * 96 + len(digests) * 64 + len(numerics or {}) * 64 + 128)
 
 
-def _scan(source, max_scan_rows, key=None, cell_chars=200, byte_budget=DIFF_BYTES):
+def _new_stats():
+    return {"types": set(), "nulls": 0, "present": 0, "numeric_sample": [],
+            "numeric_seen": 0, "rng": random.Random(42), "categories": {}}
+
+
+def _drift_numeric(item, number):
+    sample = item["numeric_sample"]
+    seen = item["numeric_seen"]
+    item["numeric_seen"] = seen + 1
+    if len(sample) < DRIFT_SAMPLE:
+        sample.append(number)
+    else:
+        index = item["rng"].randrange(seen + 1)
+        if index < DRIFT_SAMPLE:
+            sample[index] = number
+
+
+def _drift_category(item, name, raw, cell_chars):
+    kind, normalized = typed(raw)
+    if kind == "null":
+        return
+    if is_secret_name(name):
+        key = "h:" + hashlib.sha256(
+            json.dumps(normalized, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        display = None
+    else:
+        key = json.dumps(normalized, ensure_ascii=False, sort_keys=True)
+        display = sanitize(raw, cell_chars)
+    categories = item["categories"]
+    if key in categories:
+        categories[key][0] += 1
+    elif len(categories) < DRIFT_CATEGORIES:
+        categories[key] = [1, display]
+    else:
+        least = min(categories, key=lambda token: categories[token][0])
+        categories.pop(least)
+        categories[key] = [1, display]
+
+
+def _scan(source, max_scan_rows, key=None, cell_chars=200, byte_budget=DIFF_BYTES,
+          trim=False, ignore_case=False, float_tol=None, drift=False):
     columns = []
     seen = set()
     stats = {}
@@ -46,15 +117,21 @@ def _scan(source, max_scan_rows, key=None, cell_chars=200, byte_budget=DIFF_BYTE
                 if name not in seen:
                     seen.add(name)
                     columns.append(name)
-                    stats[name] = {"types": set(), "nulls": 0, "present": 0}
+                    stats[name] = _new_stats()
             for name in columns:
                 item = stats[name]
                 item["present"] += 1
-                kind, _ = typed(row.get(name))
+                raw = row.get(name)
+                kind, _ = typed(raw)
                 if kind == "null":
                     item["nulls"] += 1
                 else:
                     item["types"].add("number" if kind in ("int", "float") else kind)
+                if drift and kind != "null":
+                    number = _numeric_value(raw)
+                    if number is not None:
+                        _drift_numeric(item, number)
+                    _drift_category(item, name, raw, cell_chars)
             if key:
                 key_value = row.get(key)
                 _, key_norm = typed(key_value)
@@ -63,19 +140,27 @@ def _scan(source, max_scan_rows, key=None, cell_chars=200, byte_budget=DIFF_BYTE
                     duplicate_keys += 1
                     continue
                 preview = sanitize(row, cell_chars)
-                digests = {name: _value_digest(row.get(name)) for name in row.keys()}
-                retained_bytes += _row_memory(preview, digests)
+                digests = {name: _value_digest(row.get(name), trim=trim, ignore_case=ignore_case)
+                           for name in row.keys()}
+                numerics = {}
+                if float_tol is not None:
+                    for name in row.keys():
+                        number = _numeric_value(row.get(name))
+                        if number is not None:
+                            numerics[name] = number
+                retained_bytes += _row_memory(preview, digests, numerics)
                 if retained_bytes > byte_budget:
                     raise DataError("resource_limit", "Keyed diff exceeds the 64 MiB memory budget; lower --max-scan-rows or omit --key.")
                 rows[key_text] = {
                     "key": sanitize(key_value, cell_chars) if key_norm is not None else None,
                     "preview": preview,
                     "digests": digests,
+                    "numerics": numerics,
                 }
     for name in list(source.columns):
         if name not in seen:
             columns.append(name)
-            stats[name] = {"types": set(), "nulls": 0, "present": 0}
+            stats[name] = _new_stats()
     return columns, stats, count, truncated, rows, duplicate_keys, retained_bytes
 
 
@@ -93,6 +178,107 @@ def _null_rate(info, rows):
     return (nulls / rows) if rows else 0.0
 
 
+def _quantile(values, fraction):
+    index = max(0, math.ceil(len(values) * fraction) - 1)
+    return values[min(index, len(values) - 1)]
+
+
+def _psi(left_probabilities, right_probabilities):
+    score = 0.0
+    for left_pct, right_pct in zip(left_probabilities, right_probabilities):
+        left_pct = max(left_pct, DRIFT_EPSILON)
+        right_pct = max(right_pct, DRIFT_EPSILON)
+        score += (right_pct - left_pct) * math.log(right_pct / left_pct)
+    return score
+
+
+def _drift_severity(psi):
+    if psi >= 0.25:
+        return "major"
+    if psi >= 0.1:
+        return "moderate"
+    return "none"
+
+
+def _bin_probabilities(edges, values):
+    counts = [0] * (len(edges) + 1)
+    for value in values:
+        index = 0
+        while index < len(edges) and value > edges[index]:
+            index += 1
+        counts[index] += 1
+    total = len(values)
+    return [count / total for count in counts]
+
+
+def _numeric_drift(name, left_stats, right_stats):
+    left_values = left_stats["numeric_sample"]
+    right_values = right_stats["numeric_sample"]
+    if not left_values or not right_values:
+        return None
+    edges = sorted({_quantile(sorted(left_values), step / 10) for step in range(1, 11)})
+    if len(edges) < 2:
+        return None
+    psi = _psi(_bin_probabilities(edges, left_values), _bin_probabilities(edges, right_values))
+    return {"column": name, "kind": "numeric", "psi": psi, "severity": _drift_severity(psi),
+            "left_sample_size": len(left_values), "right_sample_size": len(right_values)}
+
+
+def _categorical_drift(name, left_stats, right_stats, limit):
+    left_categories = left_stats["categories"]
+    right_categories = right_stats["categories"]
+    left_total = sum(count for count, _ in left_categories.values())
+    right_total = sum(count for count, _ in right_categories.values())
+    if not left_total or not right_total:
+        return None
+    keys = sorted(set(left_categories) | set(right_categories))
+    left_probabilities = [left_categories.get(key, (0, None))[0] / left_total for key in keys]
+    right_probabilities = [right_categories.get(key, (0, None))[0] / right_total for key in keys]
+    psi = _psi(left_probabilities, right_probabilities)
+    entry = {"column": name, "kind": "categorical", "psi": psi, "severity": _drift_severity(psi),
+             "left_sample_size": left_total, "right_sample_size": right_total}
+    if is_secret_name(name):
+        entry["categories_redacted"] = True
+    else:
+        entry["new_categories"] = sorted(
+            (right_categories[key][1] for key in keys if key not in left_categories), key=str)[:limit]
+        entry["removed_categories"] = sorted(
+            (left_categories[key][1] for key in keys if key not in right_categories), key=str)[:limit]
+    return entry
+
+
+def _ignored_columns(spec, common):
+    if spec is None:
+        return []
+    patterns = [item.strip() for item in str(spec).split(",") if item.strip()]
+    matched = [name for name in common if name in patterns
+               or any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)]
+    return matched
+
+
+def _distribution_drift(left_stats, right_stats, common, ignored, limit):
+    entries = []
+    for name in common:
+        if name in ignored:
+            continue
+        left_type = _type_name(left_stats[name])
+        right_type = _type_name(right_stats[name])
+        entry = None
+        if left_type == "number" and right_type == "number":
+            entry = _numeric_drift(name, left_stats[name], right_stats[name])
+        if entry is None:
+            entry = _categorical_drift(name, left_stats[name], right_stats[name], limit)
+        if entry is not None:
+            entries.append(entry)
+    entries = [entry for entry in entries if entry["psi"] > 0]
+    entries.sort(key=lambda entry: -entry["psi"])
+    severity = "none"
+    for entry in entries:
+        if DRIFT_SEVERITY_RANK[entry["severity"]] > DRIFT_SEVERITY_RANK[severity]:
+            severity = entry["severity"]
+    return entries, severity
+
+
 def diff_sources(left, right, args):
     if left.format == "sqlite":
         with readonly_database(left.path) as connection:
@@ -101,11 +287,17 @@ def diff_sources(left, right, args):
         with readonly_database(right.path) as connection:
             right.table = choose_table(connection, args.table_right)
 
+    want_drift = bool(getattr(args, "drift", False) or getattr(args, "fail_on_drift", None))
     left_columns, left_stats, left_rows, left_truncated, left_map, left_dups, left_bytes = _scan(
-        left, args.max_scan_rows, key=args.key, cell_chars=args.cell_chars
+        left, args.max_scan_rows, key=args.key, cell_chars=args.cell_chars,
+        trim=bool(getattr(args, "trim", False)), ignore_case=bool(getattr(args, "ignore_case", False)),
+        float_tol=getattr(args, "float_tol", None), drift=want_drift,
     )
     right_columns, right_stats, right_rows, right_truncated, right_map, right_dups, _ = _scan(
-        right, args.max_scan_rows, key=args.key, cell_chars=args.cell_chars, byte_budget=max(1, DIFF_BYTES - left_bytes)
+        right, args.max_scan_rows, key=args.key, cell_chars=args.cell_chars,
+        byte_budget=max(1, DIFF_BYTES - left_bytes),
+        trim=bool(getattr(args, "trim", False)), ignore_case=bool(getattr(args, "ignore_case", False)),
+        float_tol=getattr(args, "float_tol", None), drift=want_drift,
     )
 
     left_set = set(left_columns)
@@ -113,6 +305,8 @@ def diff_sources(left, right, args):
     columns_added = [name for name in right_columns if name not in left_set]
     columns_removed = [name for name in left_columns if name not in right_set]
     common = [name for name in left_columns if name in right_set]
+    ignore_spec = getattr(args, "ignore_columns", None)
+    ignored = _ignored_columns(ignore_spec, common)
 
     type_changes = []
     null_rate_changes = []
@@ -139,6 +333,16 @@ def diff_sources(left, right, args):
         "type_changes": type_changes,
         "null_rate_changes": null_rate_changes,
     }
+    if ignore_spec is not None:
+        result["ignored_columns"] = ignored
+
+    if want_drift:
+        entries, severity = _distribution_drift(left_stats, right_stats, common, set(ignored), args.limit)
+        result.update({
+            "drift_severity": severity,
+            "drift_detected": severity != "none",
+            "distribution_drift": entries,
+        })
 
     if args.key:
         if args.key not in left_set or args.key not in right_set:
@@ -147,8 +351,9 @@ def diff_sources(left, right, args):
         removed_keys = [left_map[k]["key"] for k in left_map.keys() if k not in right_map]
         changed = []
         changed_count = 0
-        shared = [name for name in common if name != args.key]
+        shared = [name for name in common if name != args.key and name not in ignored]
         null_digest = _value_digest(None)
+        float_tol = getattr(args, "float_tol", None)
         for key_text in left_map.keys():
             if key_text not in right_map:
                 continue
@@ -156,10 +361,17 @@ def diff_sources(left, right, args):
             right_entry = right_map[key_text]
             left_digests = left_entry["digests"]
             right_digests = right_entry["digests"]
-            diffs = [
-                name for name in shared
-                if left_digests.get(name, null_digest) != right_digests.get(name, null_digest)
-            ]
+            diffs = []
+            for name in shared:
+                if left_digests.get(name, null_digest) == right_digests.get(name, null_digest):
+                    continue
+                if float_tol is not None:
+                    left_number = (left_entry.get("numerics") or {}).get(name)
+                    right_number = (right_entry.get("numerics") or {}).get(name)
+                    if (left_number is not None and right_number is not None
+                            and abs(left_number - right_number) <= float_tol):
+                        continue
+                diffs.append(name)
             if diffs:
                 changed_count += 1
                 if len(changed) < args.limit:

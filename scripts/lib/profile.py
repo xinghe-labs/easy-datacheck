@@ -9,7 +9,7 @@ import re
 from collections import Counter
 from contextlib import closing
 
-from .common import DEFAULT_CELL, DataError, is_secret_name, clipped, quote_identifier, typed
+from .common import DEFAULT_CELL, DataError, is_secret_name, clipped, quote_identifier, typed, value_shape
 from .source import choose_table, readonly_database, table_names
 
 DISTINCT_CAP = 2048
@@ -29,12 +29,15 @@ class ColumnStats:
         self.frequencies = {}
         self.frequency_approximate = False
         self.numeric_count = 0
+        self.zero_count = 0
+        self.negative_count = 0
         self.minimum = self.maximum = None
         self.mean = 0.0
         self.m2 = 0.0
         self.leading_zero_numeric = 0
         self.whitespace_issues = 0
         self.min_length = self.max_length = None
+        self.shapes = Counter()
         self.numbers = []
         self.rng = random.Random(42)
 
@@ -75,6 +78,10 @@ class ColumnStats:
         if kind in ("int", "float"):
             self.numeric_count += 1
             number = float(value)
+            if number == 0:
+                self.zero_count += 1
+            if number < 0:
+                self.negative_count += 1
             self.minimum = number if self.minimum is None else min(self.minimum, number)
             self.maximum = number if self.maximum is None else max(self.maximum, number)
             delta = number - self.mean
@@ -86,17 +93,30 @@ class ColumnStats:
                 index = self.rng.randrange(self.numeric_count)
                 if index < NUMERIC_SAMPLE:
                     self.numbers[index] = number
+        if kind in ("string", "datetime"):
+            shape = value_shape(str(raw))
+            if shape:
+                if shape in self.shapes or len(self.shapes) < FREQUENCY_CAP:
+                    self.shapes[shape] += 1
+                else:
+                    least = min(self.shapes, key=self.shapes.get)
+                    count = self.shapes.pop(least)
+                    self.shapes[shape] = count + 1
 
-    def result(self, rows, top_k):
+    def result(self, rows, top_k, strict_privacy=False):
         kinds = set(self.types)
         kind = "null" if not kinds else next(iter(kinds)) if len(kinds) == 1 else "float" if kinds <= {"int", "float"} else "mixed"
         nulls = self.nulls + rows - self.present
         non_null = self.present - self.nulls
+        is_unique = (len(self.distinct) == non_null) if not self.distinct_capped and non_null > 0 else None
         flags = []
         if rows and nulls / rows >= 0.5:
             flags.append("high_null_rate")
         if kind == "mixed":
             flags.append("mixed_types")
+            numeric_count = self.types.get("int", 0) + self.types.get("float", 0)
+            if non_null > 0 and numeric_count / non_null >= 0.9:
+                flags.append("mostly_numeric")
         if len(self.distinct) == 1 and non_null >= 2 and nulls == 0:
             flags.append("constant_value")
         if self.leading_zero_numeric > 0:
@@ -107,38 +127,87 @@ class ColumnStats:
                   "null_count": nulls, "null_rate": nulls / rows if rows else 0,
                   "distinct_count": len(self.distinct), "distinct_capped": self.distinct_capped,
                   "duplicate_count": None if self.distinct_capped else non_null - len(self.distinct),
-                  "is_unique": (len(self.distinct) == non_null) if not self.distinct_capped and non_null > 0 else None,
+                  "is_unique": is_unique,
                   "top_values_approximate": self.frequency_approximate,
                   "top_values": [{"value": value, "count": count, "max_count_error": error}
                                  for value, count, error in sorted(self.frequencies.values(), key=lambda item: (-item[1], item[0]))[:top_k]],
+                  "bottom_values": [{"value": value, "count": count, "max_count_error": error}
+                                   for value, count, error in sorted(self.frequencies.values(), key=lambda item: (item[1], item[0]))[:top_k]],
+                  "bottom_values_exact": not self.frequency_approximate,
                   "anomalies": flags}
+        if self.shapes:
+            result["top_shapes"] = [{"shape": shape, "count": count}
+                                    for shape, count in sorted(self.shapes.items(), key=lambda item: (-item[1], item[0]))[:min(top_k, 5)]]
+        if kind == "null":
+            role = "empty"
+        elif kind == "bool":
+            role = "boolean"
+        elif kind == "datetime":
+            role = "temporal"
+        elif is_unique is True and non_null >= 2 and kind in ("int", "string"):
+            role = "identifier"
+        elif kind in ("int", "float"):
+            role = "metric"
+        elif kind == "string" and not self.distinct_capped and len(self.distinct) <= 50 and (non_null >= 5 or len(self.distinct) < non_null):
+            role = "dimension"
+        elif kind == "string":
+            role = "text"
+        else:
+            role = "mixed"
+        result["suggested_role"] = role
         if self.numbers:
             values = sorted(self.numbers)
             # Nearest-rank p95; use an overflow-safe midpoint for even samples.
             middle = len(values) // 2
             median = values[middle] if len(values) % 2 else values[middle - 1] / 2 + values[middle] / 2
+            p25 = values[max(0, math.ceil(len(values) * .25) - 1)]
+            p75 = values[max(0, math.ceil(len(values) * .75) - 1)]
             result["numeric"] = {"count": self.numeric_count, "min": self.minimum, "max": self.maximum,
                                  "mean": self.mean, "stddev": math.sqrt(self.m2 / self.numeric_count),
                                  "median": median,
-                                 "p25": values[max(0, math.ceil(len(values) * .25) - 1)],
-                                 "p75": values[max(0, math.ceil(len(values) * .75) - 1)],
+                                 "p25": p25,
+                                 "p75": p75,
                                  "p95": values[max(0, math.ceil(len(values) * .95) - 1)],
                                  "p99": values[max(0, math.ceil(len(values) * .99) - 1)],
                                  "quantiles_approximate": self.numeric_count > NUMERIC_SAMPLE,
-                                 "quantile_sample_size": len(values)}
+                                 "quantile_sample_size": len(values),
+                                 "zero_count": self.zero_count,
+                                 "negative_count": self.negative_count}
+            if len(values) >= 4:
+                iqr = p75 - p25
+                if iqr > 0:
+                    lower_1_5, upper_1_5 = p25 - 1.5 * iqr, p75 + 1.5 * iqr
+                    lower_3_0, upper_3_0 = p25 - 3.0 * iqr, p75 + 3.0 * iqr
+                    result["numeric"]["outliers"] = {
+                        "iqr_1_5_count": sum(1 for value in values if value < lower_1_5 or value > upper_1_5),
+                        "extreme_3_0_count": sum(1 for value in values if value < lower_3_0 or value > upper_3_0),
+                        "sample_size": len(values),
+                    }
         if self.types.get("string"):
             result["string_length"] = {"min": self.min_length, "max": self.max_length}
         if is_secret_name(self.name):
             for item in result["top_values"]:
                 item["value"] = "[REDACTED]"
+            for item in result["bottom_values"]:
+                item["value"] = "[REDACTED]"
+            if "top_shapes" in result:
+                for item in result["top_shapes"]:
+                    item["shape"] = "[REDACTED]"
             if "numeric" in result:
                 result["numeric"] = {"count": self.numeric_count, "redacted": True}
             if "string_length" in result:
                 result["string_length"] = {"redacted": True}
+        if strict_privacy:
+            for item in result["top_values"]:
+                item["value"] = "[STRICT_PRIVACY]"
+            for item in result["bottom_values"]:
+                item["value"] = "[STRICT_PRIVACY]"
+            if "numeric" in result:
+                result["numeric"] = {"count": self.numeric_count, "strict_privacy": True}
         return result
 
 
-def tabular_profile(source, max_scan_rows, top_k):
+def tabular_profile(source, max_scan_rows, top_k, strict_privacy=False):
     columns = {}
     count, truncated = 0, False
     scanned_names = []
@@ -156,13 +225,17 @@ def tabular_profile(source, max_scan_rows, top_k):
     for name in scanned_names if count else source.columns:
         if name not in columns:
             columns[name] = ColumnStats(name)
-    return {**source.metadata(), "scanned_rows": count, "row_count": None if truncated else count,
-            "row_count_is_exact": not truncated, "truncated": truncated,
-            "column_names": list(columns), "columns": [value.result(count, top_k) for value in columns.values()],
-            "anomalies": ["malformed_rows"] if source.malformed_rows else []}
+    result = {**source.metadata(), "scanned_rows": count, "row_count": None if truncated else count,
+              "row_count_is_exact": not truncated, "truncated": truncated,
+              "column_names": list(columns), "columns": [value.result(count, top_k, strict_privacy) for value in columns.values()],
+              "anomalies": ["malformed_rows"] if source.malformed_rows else []}
+    if strict_privacy:
+        result["strict_privacy"] = True
+    return result
 
 
-def sqlite_profile(source, args):
+def sqlite_profile(source, args, strict_privacy=False):
+    strict_privacy = bool(strict_privacy or getattr(args, "strict_privacy", False))
     with readonly_database(source.path) as connection:
         names = table_names(connection)
         if args.table:
@@ -187,5 +260,7 @@ def sqlite_profile(source, args):
                            "indexes": indexes[:args.limit], "indexes_truncated": len(indexes) > args.limit})
     result = {**source.metadata(), "tables": tables, "table_count": len(names), "tables_truncated": len(names) > args.limit}
     if args.table:
-        result["table_profile"] = tabular_profile(source, args.max_scan_rows, args.top_k)
+        result["table_profile"] = tabular_profile(source, args.max_scan_rows, args.top_k, strict_privacy)
+    if strict_privacy:
+        result["strict_privacy"] = True
     return result

@@ -6,10 +6,16 @@ import csv
 import datetime as dt
 import gzip
 import importlib
+import io
 import json
+import math
+import re
 import sqlite3
+import sys
 import tempfile
 import time
+import zipfile
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -18,7 +24,8 @@ from .common import DataError, MAX_COLUMNS, MAX_FIELD, MAX_RECORD, quote_identif
 csv.field_size_limit(MAX_FIELD)
 FORMATS = {".csv": "csv", ".tsv": "tsv", ".jsonl": "jsonl", ".ndjson": "jsonl",
            ".json": "json", ".sqlite": "sqlite", ".db": "sqlite", ".log": "log", ".txt": "log",
-           ".parquet": "parquet"}
+           ".parquet": "parquet", ".xlsx": "xlsx"}
+XLSX_ENTRY_LIMIT = 64 * 1024 * 1024
 
 
 def detect_format(path):
@@ -27,8 +34,19 @@ def detect_format(path):
         name = name[:-3]
     suffix = Path(name).suffix
     if suffix not in FORMATS:
-        raise DataError("unsupported_format", "Supported: CSV, TSV, JSONL/NDJSON, JSON, SQLite/DB, LOG/TXT, Parquet and .gz variants.")
+        raise DataError("unsupported_format", "Supported: CSV, TSV, JSONL/NDJSON, JSON, SQLite/DB, LOG/TXT, Parquet, XLSX and .gz variants.")
     return FORMATS[suffix]
+
+
+def parse_delimiter(value):
+    """Normalize a CSV/TSV delimiter override; None keeps the format default."""
+    if value is None:
+        return None
+    if value.lower() in ("\\t", "tab"):
+        return "\t"
+    if len(value) != 1 or value in ("\r", "\n"):
+        raise DataError("invalid_arguments", "Delimiter must be a single character (or 'tab'/'\\t').")
+    return value
 
 
 def binary_open(path):
@@ -56,6 +74,10 @@ def detect_encoding(path):
     with binary_open(path) as stream:
         # One extra byte distinguishes "sample is the whole file" from "more follows".
         probe = stream.read(65537)
+    return _detect_encoding_from_probe(probe)
+
+
+def _detect_encoding_from_probe(probe):
     sample, at_eof = probe[:65536], len(probe) < 65537
     if sample.startswith(codecs.BOM_UTF8):
         return "utf-8-sig"
@@ -79,7 +101,6 @@ def detect_encoding(path):
 
 @contextmanager
 def text_open(path, encoding):
-    import io
     with binary_open(path) as stream:
         with io.TextIOWrapper(stream, encoding=encoding, errors="strict", newline="") as text:
             yield text
@@ -229,27 +250,370 @@ def json_values(stream):
         buffer = buffer[1:]
 
 
+def _xlsx_local(tag):
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def _xlsx_attribute(element, name):
+    for key, value in element.attrib.items():
+        if key == name or _xlsx_local(key) == name:
+            return value
+    return None
+
+
+def _xlsx_info(archive, name):
+    try:
+        info = archive.getinfo(name)
+    except KeyError as exc:
+        raise DataError("invalid_xlsx", "Missing XLSX archive part: " + name) from exc
+    if info.file_size > XLSX_ENTRY_LIMIT:
+        raise DataError("resource_limit", "XLSX archive entry exceeds the 64 MiB limit: " + name)
+    return info
+
+
+class _XlsxReader:
+    def __init__(self, stream, name):
+        self.stream = stream
+        self.name = name
+        self.count = 0
+
+    def read(self, size=-1):
+        try:
+            chunk = self.stream.read(size)
+        except (MemoryError, RecursionError):
+            raise
+        except Exception as exc:
+            raise DataError("invalid_xlsx", "Corrupt XLSX archive entry: " + self.name) from exc
+        self.count += len(chunk)
+        if self.count > XLSX_ENTRY_LIMIT:
+            raise DataError("resource_limit", "XLSX archive entry exceeds the 64 MiB decompressed limit: " + self.name)
+        return chunk
+
+    def close(self):
+        self.stream.close()
+
+
+def _xlsx_read(archive, name):
+    reader = _XlsxReader(archive.open(_xlsx_info(archive, name)), name)
+    data = bytearray()
+    try:
+        while True:
+            chunk = reader.read(1024 * 1024)
+            if not chunk:
+                break
+            data.extend(chunk)
+    finally:
+        reader.close()
+    return bytes(data)
+
+
+def _xlsx_xml(archive, name):
+    try:
+        return ET.fromstring(_xlsx_read(archive, name))
+    except DataError:
+        raise
+    except (ET.ParseError, LookupError, ValueError) as exc:
+        raise DataError("invalid_xlsx", "Malformed XLSX XML in " + name + ": " + str(exc)) from exc
+
+
+def _xlsx_target(target):
+    target = target.replace("\\", "/")
+    if target.startswith("/"):
+        parts = []
+        target = target.lstrip("/")
+    else:
+        parts = [] if target.startswith("xl/") else ["xl"]
+    for part in target.split("/"):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(part)
+    return "/".join(parts)
+
+
+def _xlsx_worksheets(archive):
+    workbook = _xlsx_xml(archive, "xl/workbook.xml")
+    relationships = {}
+    names = set(archive.namelist())
+    if "xl/_rels/workbook.xml.rels" in names:
+        rels = _xlsx_xml(archive, "xl/_rels/workbook.xml.rels")
+        for element in rels.iter():
+            if _xlsx_local(element.tag) != "Relationship":
+                continue
+            identifier = _xlsx_attribute(element, "Id")
+            target = _xlsx_attribute(element, "Target")
+            mode = (_xlsx_attribute(element, "TargetMode") or "").lower()
+            if identifier and target and mode != "external":
+                relationships[identifier] = target
+    worksheets = []
+    for element in workbook.iter():
+        if _xlsx_local(element.tag) != "sheet":
+            continue
+        name = _xlsx_attribute(element, "name")
+        if not name:
+            continue
+        target = relationships.get(_xlsx_attribute(element, "id"))
+        if target is None:
+            target = "worksheets/sheet" + str(len(worksheets) + 1) + ".xml"
+        worksheets.append((name, _xlsx_target(target)))
+    return worksheets
+
+
+def _xlsx_text(element):
+    parts = []
+    for child in element:
+        tag = _xlsx_local(child.tag)
+        if tag == "t":
+            parts.append(child.text or "")
+        elif tag == "r":
+            for node in child:
+                if _xlsx_local(node.tag) == "t":
+                    parts.append(node.text or "")
+    return "".join(parts)
+
+
+def _xlsx_shared_strings(archive):
+    name = "xl/sharedStrings.xml"
+    if name not in archive.namelist():
+        return []
+    root = _xlsx_xml(archive, name)
+    return [_xlsx_text(item) for item in root if _xlsx_local(item.tag) == "si"]
+
+
+def _xlsx_column_index(reference):
+    index = 0
+    letters = 0
+    for char in reference or "":
+        if "A" <= char <= "Z" or "a" <= char <= "z":
+            index = index * 26 + (ord(char.upper()) - 64)
+            letters += 1
+            if index > MAX_COLUMNS:
+                return MAX_COLUMNS
+        else:
+            break
+    return index - 1 if letters else None
+
+
+def _xlsx_inline_text(cell):
+    for child in cell:
+        if _xlsx_local(child.tag) == "is":
+            return _xlsx_text(child)
+    return ""
+
+
+def _xlsx_number(text):
+    text = text.strip()
+    if not text:
+        return None
+    if re.fullmatch(r"[+-]?\d+", text):
+        try:
+            return int(text)
+        except ValueError:
+            return text
+    try:
+        number = float(text)
+    except ValueError:
+        return text
+    return number if math.isfinite(number) else text
+
+
+def _xlsx_cell_value(cell, shared):
+    kind = (_xlsx_attribute(cell, "t") or "n").lower()
+    if kind == "inlinestr":
+        return _xlsx_inline_text(cell)
+    value = None
+    for child in cell:
+        if _xlsx_local(child.tag) == "v":
+            value = child.text or ""
+            break
+    if kind == "s":
+        if value is None or not value.strip():
+            return None
+        try:
+            index = int(value.strip())
+        except ValueError:
+            return None
+        return shared[index] if 0 <= index < len(shared) else None
+    if kind == "str":
+        return value
+    if kind == "b":
+        text = (value or "").strip().lower()
+        if text in ("true", "1"):
+            return True
+        if text in ("false", "0"):
+            return False
+        return None
+    if kind == "e":
+        return None
+    if kind == "d":
+        return value
+    if value is None:
+        return None
+    return _xlsx_number(value)
+
+
+def _xlsx_row_values(row, shared):
+    values = []
+    next_index = 0
+    for cell in row:
+        if _xlsx_local(cell.tag) != "c":
+            continue
+        index = _xlsx_column_index(_xlsx_attribute(cell, "r"))
+        if index is not None and index >= MAX_COLUMNS:
+            raise DataError("resource_limit", "Input exceeds the 256-column limit.")
+        if index is None or index < 0:
+            index = next_index
+        next_index = index + 1
+        while len(values) <= index:
+            values.append(None)
+        values[index] = _xlsx_cell_value(cell, shared)
+    return values
+
+
+def _xlsx_has_content(values):
+    for value in values:
+        if value is None:
+            continue
+        if isinstance(value, str):
+            if value.strip():
+                return True
+        else:
+            return True
+    return False
+
+
+def _xlsx_rows(archive, path, shared):
+    reader = _XlsxReader(archive.open(_xlsx_info(archive, path)), path)
+    try:
+        for event, element in ET.iterparse(reader, events=("end",)):
+            if _xlsx_local(element.tag) != "row":
+                continue
+            values = _xlsx_row_values(element, shared)
+            element.clear()
+            yield values
+    except DataError:
+        raise
+    except (ET.ParseError, LookupError, ValueError) as exc:
+        raise DataError("invalid_xlsx", "Malformed XLSX worksheet XML in " + path + ": " + str(exc)) from exc
+    finally:
+        reader.close()
+
+
 class DataSource:
-    def __init__(self, path, table=None):
-        self.path = Path(path).expanduser().resolve()
-        if not self.path.is_file():
-            raise DataError("file_not_found", "Input is not a readable file: " + str(self.path))
-        self.format = detect_format(self.path)
-        self.encoding = None if self.format in ("sqlite", "parquet") else detect_encoding(self.path)
+    def __init__(self, path, table=None, sheet=None, fmt=None, stdin_bytes=None, delimiter=None):
+        if str(path) == "-":
+            if fmt is None:
+                raise DataError("invalid_arguments", "Specify --format (csv, tsv, jsonl, json, log) when reading from stdin '-'.")
+            raw = stdin_bytes if stdin_bytes is not None else sys.stdin.buffer.read(64 * 1024 * 1024 + 1)
+            if len(raw) > 64 * 1024 * 1024:
+                raise DataError("resource_limit", "Stdin input exceeds the 64 MiB limit.")
+            self._stdin_bytes = raw
+            self.path = Path("-")
+            self.format = fmt
+            self.encoding = None if fmt in ("sqlite", "parquet", "xlsx") else _detect_encoding_from_probe(raw[:65537])
+        else:
+            self._stdin_bytes = None
+            self.path = Path(path).expanduser().resolve()
+            if not self.path.is_file():
+                raise DataError("file_not_found", "Input is not a readable file: " + str(self.path))
+            self.format = fmt if fmt is not None else detect_format(self.path)
+            self.encoding = None if self.format in ("sqlite", "parquet", "xlsx") else detect_encoding(self.path)
         self.table = table
+        self.sheet = sheet
+        self.delimiter = parse_delimiter(delimiter)
+        self.sheets = None
         self.columns = []
         self.malformed_rows = 0
         self.warnings = []
         self.cells_truncated = 0
 
+    def open_binary(self):
+        if self._stdin_bytes is not None:
+            return io.BytesIO(self._stdin_bytes)
+        return binary_open(self.path)
+
+    @contextmanager
+    def open_text(self):
+        if self._stdin_bytes is not None:
+            with io.TextIOWrapper(io.BytesIO(self._stdin_bytes), encoding=self.encoding,
+                                  errors="strict", newline="") as text:
+                yield text
+        else:
+            with text_open(self.path, self.encoding) as text:
+                yield text
+
     def metadata(self):
-        return {"path": str(self.path), "format": self.format, "encoding": self.encoding,
-                "table": self.table, "malformed_rows": self.malformed_rows,
-                "warnings": self.warnings, "cells_truncated": self.cells_truncated}
+        result = {"path": str(self.path), "format": self.format, "encoding": self.encoding,
+                  "table": self.table, "malformed_rows": self.malformed_rows,
+                  "warnings": self.warnings, "cells_truncated": self.cells_truncated}
+        if self.format == "xlsx":
+            result["sheet"] = self.sheet
+            result["sheets"] = self.sheets
+        return result
 
     def warn(self, message):
         if message not in self.warnings and len(self.warnings) < 10:
             self.warnings.append(message)
+
+    def apply_headers(self, headers, label="CSV"):
+        if len(headers) > MAX_COLUMNS:
+            raise DataError("resource_limit", "Input exceeds the 256-column limit.")
+        for index, value in enumerate(headers):
+            text = "" if value is None else str(value)
+            original = text.strip() or "column_" + str(index + 1)
+            name, suffix = original, 2
+            while name in self.columns:
+                name = original + "_" + str(suffix)
+                suffix += 1
+            if name != original or not text.strip():
+                self.warn("Empty/duplicate " + label + " headers were assigned unique names.")
+            if len(name) > 1024:
+                raise DataError("resource_limit", "Column name exceeds 1024 characters.")
+            self.columns.append(name)
+
+    def xlsx_rows(self):
+        stream = self.open_binary()
+        try:
+            try:
+                archive = zipfile.ZipFile(stream)
+            except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, RuntimeError, NotImplementedError, EOFError) as exc:
+                raise DataError("invalid_xlsx", "Invalid XLSX ZIP archive: " + str(exc)) from exc
+            with archive:
+                try:
+                    for info in archive.infolist():
+                        if info.filename.lower().endswith(".xml") and info.file_size > XLSX_ENTRY_LIMIT:
+                            raise DataError("resource_limit", "XLSX archive entry exceeds the 64 MiB limit: " + info.filename)
+                    worksheets = _xlsx_worksheets(archive)
+                    self.sheets = [name for name, _ in worksheets]
+                    if self.sheet is not None and self.sheet not in self.sheets:
+                        raise DataError("unknown_sheet", "Worksheet does not exist: " + self.sheet)
+                    if not worksheets:
+                        raise DataError("empty_input", "Workbook has no worksheets.")
+                    if self.sheet is None:
+                        self.sheet = self.sheets[0]
+                    paths = dict(worksheets)
+                    shared = _xlsx_shared_strings(archive)
+                    header = None
+                    for values in _xlsx_rows(archive, paths[self.sheet], shared):
+                        if not _xlsx_has_content(values):
+                            continue
+                        if header is None:
+                            self.apply_headers(values, "XLSX")
+                            header = len(self.columns)
+                            continue
+                        row = list(values[:header]) + [None] * max(0, header - len(values))
+                        yield self.normalize(dict(zip(self.columns, row)))
+                except DataError:
+                    raise
+                except (ET.ParseError, LookupError, ValueError) as exc:
+                    raise DataError("invalid_xlsx", "Malformed XLSX XML: " + str(exc)) from exc
+                except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, RuntimeError, NotImplementedError, EOFError) as exc:
+                    raise DataError("invalid_xlsx", "Cannot read XLSX workbook: " + str(exc)) from exc
+        finally:
+            stream.close()
 
     def normalize(self, value):
         row = value if isinstance(value, dict) else {"value": value}
@@ -272,6 +636,9 @@ class DataSource:
     def rows(self):
         if self.format == "log":
             raise DataError("unsupported_operation", "Use profile or logs for plain text logs.")
+        if self.format == "xlsx":
+            yield from self.xlsx_rows()
+            return
         if self.format == "parquet":
             try:
                 duckdb = importlib.import_module("duckdb")
@@ -308,7 +675,7 @@ class DataSource:
                 for values in cursor:
                     yield self.normalize(dict(zip(self.columns, values)))
             return
-        with text_open(self.path, self.encoding) as stream:
+        with self.open_text() as stream:
             if self.format in ("csv", "tsv"):
                 def csv_lines():
                     for line in bounded_lines(stream):
@@ -316,24 +683,12 @@ class DataSource:
                             raise DataError("resource_limit", "CSV physical line exceeds 4 MiB.")
                         yield line
 
-                reader = csv.reader(csv_lines(), delimiter="\t" if self.format == "tsv" else ",", strict=True)
+                reader = csv.reader(csv_lines(), delimiter=self.delimiter or ("\t" if self.format == "tsv" else ","), strict=True)
                 try:
                     headers = next(reader)
                 except StopIteration:
                     return
-                if len(headers) > MAX_COLUMNS:
-                    raise DataError("resource_limit", "Input exceeds the 256-column limit.")
-                for index, name in enumerate(headers):
-                    original = name.strip() or "column_" + str(index + 1)
-                    name, suffix = original, 2
-                    while name in self.columns:
-                        name = original + "_" + str(suffix)
-                        suffix += 1
-                    if name != original or not headers[index].strip():
-                        self.warn("Empty/duplicate CSV headers were assigned unique names.")
-                    if len(name) > 1024:
-                        raise DataError("resource_limit", "Column name exceeds 1024 characters.")
-                    self.columns.append(name)
+                self.apply_headers(headers, "CSV")
                 while True:
                     try:
                         values = next(reader)

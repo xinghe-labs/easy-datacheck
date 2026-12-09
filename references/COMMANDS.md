@@ -4,7 +4,7 @@ All examples run from the skill directory. Input paths may be absolute or relati
 
 Load command details only as needed:
 
-- [PROFILE_QUERY.md](PROFILE_QUERY.md): `profile` and `query` flags, examples, approximations, and SQL safety.
+- [PROFILE_QUERY.md](PROFILE_QUERY.md): `profile`, `query`, `diff` and `check` flags, rule specs, examples, approximations, and SQL safety.
 - [SAMPLE_LOGS.md](SAMPLE_LOGS.md): `sample` and `logs` flags, sampling semantics, redaction, and stack clustering.
 
 ## Common interface
@@ -12,8 +12,11 @@ Load command details only as needed:
 ```powershell
 python -B scripts/easy-datacheck.py --help
 python -B scripts/easy-datacheck.py profile --help
+python -B scripts/easy-datacheck.py --version
 python -B scripts/easy-datacheck.py doctor --json
 ```
+
+`--version` prints `easy-datacheck <version>` and exits 0.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
@@ -30,6 +33,8 @@ Success exits 0. Input, argument, SQL and safety failures exit 2 with:
 {"ok":false,"skill":"easy-datacheck","command":"query","error":{"code":"unsafe_sql","message":"Only SELECT, WITH ... SELECT, and EXPLAIN QUERY PLAN are allowed."},"output_truncated":false}
 ```
 
+`check` is the deliberate exception: it exits `0` when every rule passes, `1` when at least one rule fails, and `2` on invalid rules or input/runtime errors. A rule-failure run still prints `ok:true`, `passed:false` and per-rule evidence to stdout; stderr stays empty. Treat exit `1` as a completed validation with findings, not as a tool failure. `pii --fail-on-pii` (PII detected) and `diff --fail-on-drift` (drift at/above threshold) use the same `1`-with-`ok:true`/empty-stderr convention.
+
 Interrupts exit 130. Error messages are always redacted, including when `logs --no-redact` is used. A closed stdout pipe ends quietly. Output is JSON rather than a formatted terminal table so agents do not have to parse presentation text.
 
 `doctor` reports `runtime`, `platform` and `optional_accelerators.duckdb.available`. The optional probe checks module discoverability without importing DuckDB; probe failures report false. DuckDB is not required, and discoverability does not verify that it can run.
@@ -38,23 +43,25 @@ Interrupts exit 130. Error messages are always redacted, including when `logs --
 
 | Extensions | Interpretation |
 | --- | --- |
-| `.csv`, `.tsv` | Header row required; comma/tab delimiter; quoted multiline fields supported |
+| `.csv`, `.tsv` | Header row required; comma/tab delimiter, overridable with `--delimiter CHAR` (one character, `tab` or `\t`); `diff` uses `--delimiter-left`/`--delimiter-right`; quoted multiline fields supported |
 | `.jsonl`, `.ndjson` | One JSON value per nonblank physical line |
 | `.json` | A root array streamed record by record, or one root object interpreted as one row |
 | `.sqlite`, `.db` | Tables/views in a read-only SQLite connection |
-| `.parquet` | Columnar input for `profile`, `sample`, `diff` and `query`; requires the optional `duckdb` package |
-| `.log`, `.txt` | Plain logs for profile/logs commands |
+| `.parquet` | Columnar input for `profile`, `sample`, `diff`, `check` and `query`; requires the optional `duckdb` package |
+| `.xlsx` | First worksheet by default; use `--sheet` (or `--sheet-left`/`--sheet-right` for `diff`); stdlib-only ZIP/XML reader with a 64 MiB decompressed XML entry cap |
+| `.log`, `.txt` | Plain logs for profile/logs commands; `logs -` reads bounded stdin |
 | Any above + `.gz` | Decompress on the fly; SQLite uses a temporary read-only snapshot |
 
-Extensions are case-insensitive. Text detection checks a maximum of 64 KiB with incremental decoders: UTF-8 BOM, UTF-16 BOM (LE/BE), UTF-8, then GB18030 (GBK compatible). Pure ASCII is UTF-8. UTF-16 with a BOM is decoded as `utf-16` by the same readers used for CSV/TSV/JSONL/JSON/logs. Encoding detection is heuristic; a later invalid byte causes `encoding_error` rather than silent replacement. Unsupported encodings need transcoding. CSV dialect selection is explicit by extension, not guessed. Parquet is only readable when `duckdb` is installed; no package is installed automatically.
+Extensions are case-insensitive. `--delimiter` applies to CSV/TSV readers for `profile`, `check`, `query` and `sample` (and to DuckDB `read_csv_auto`); a multi-character value or a CR/LF raises `invalid_arguments`. Text detection checks a maximum of 64 KiB with incremental decoders: UTF-8 BOM, UTF-16 BOM (LE/BE), UTF-8, then GB18030 (GBK compatible). Pure ASCII is UTF-8. UTF-16 with a BOM is decoded as `utf-16` by the same readers used for CSV/TSV/JSONL/JSON/logs. Encoding detection is heuristic; a later invalid byte causes `encoding_error` rather than silent replacement. Unsupported encodings need transcoding. CSV dialect selection is explicit by extension, not guessed. Parquet is only readable when `duckdb` is installed; no package is installed automatically. XLSX values are read from worksheet XML (shared, inline, numeric, boolean and error cells); the first non-empty row is the header and `null`/error cells count as null. Each decompressed XML entry is capped at 64 MiB and the archive is read in streaming order.
 
 Blank CSV/JSONL lines are ignored. Ragged/broken CSV records and invalid/oversized JSONL lines are skipped, counted in `malformed_rows` and described by bounded `warnings`. A broken multiline CSV record can consume the remainder of that record. Invalid root JSON is a hard error when reached. Head/limited scans intentionally do not validate the unread remainder. Empty/duplicate CSV headers get unique names; JSON keys are the union of observed keys. Missing keys count as null. Nested values become JSON text; scalar JSONL/array elements use column `value`. SQLite BLOBs are displayed as hex.
 
 ## Hard resource boundaries and troubleshooting
 
 - Maximum observed columns: 256; column-name length: 1024 characters.
+- `check` rules files are capped at 1 MiB. `unique` keeps SHA-256 digests under a 32 MiB budget and raises `resource_limit` when exceeded. At most 5 failing examples per rule are retained (`--max-examples 0-5`, default 3). `pii` retains at most 1000 findings; `diff --drift` keeps per-column numeric reservoirs (4,096 values) and category counters (256 categories).
 - Retained query previews and sample rows have a 16 MiB estimated memory cap. Query preview output sets `memory_limited`/`truncated` if reached; sampling fails with `resource_limit` so its allocation semantics remain intact. Stratification keys are limited to 4096 characters; at most 10000 SQLite tables/views are enumerated.
 - Maximum JSON record/physical text line: 4 Mi characters; CSV fields: 1 Mi characters. Oversized JSONL lines are skipped with counts, oversized CSV physical lines and JSON records fail, oversized log lines are omitted and counted. Nested/large field previews are trimmed at 1 Mi characters, with `cells_truncated` disclosed. Malformed deep JSON fails cleanly.
 - Compressed SQLite snapshots are limited to 512 MiB decompressed on disk and cleaned on exit. Input databases are never overwritten. Live SQLite locking/WAL conditions can still cause read failures; use an authorized consistent snapshot if necessary.
 - A high output budget does not remove scan/import/memory limits. Use a narrower SELECT, filters, smaller `--n` or a chosen SQLite table to get focused evidence.
-- `invalid_arguments`: inspect the subcommand's `--help`. `file_not_found`: check path and working directory. `encoding_error`: transcode to UTF-8 (or provide a BOM-marked UTF-16 file). `invalid_json`: repair the file or use valid JSONL records. `table_required`: inspect `profile` then select `--table`. `unsafe_sql`: use one read-only SELECT. `query_timeout`: narrow the query or query an indexed SQLite table. `optional_dependency_missing`: install `duckdb` in an authorized environment or choose a supported tabular/SQLite input. `resource_limit`: reduce input or use SQLite.
+- `invalid_arguments`: inspect the subcommand's `--help`; `--delimiter` must be one character (or `tab`/`\t`). `file_not_found`: check path and working directory. `encoding_error`: transcode to UTF-8 (or provide a BOM-marked UTF-16 file). `invalid_json`: repair the file or use valid JSONL records. `invalid_rule`: fix the `--rule` shorthand/JSON object or the `--rules` file; rules are validated before any row is read. `unknown_sheet`: inspect `sheets` in a profile result and choose `--sheet`. `table_required`: inspect `profile` then select `--table`. `unknown_column`/`invalid_query`: fix `--select`/`--where` names, or note that `--select` patterns/exclusions left no columns. `conflicting_options`: `query --also` requires `--sql` and cannot mix `--sql` with convenience flags. `unsafe_sql`: use one read-only SELECT. `query_timeout`: narrow the query or query an indexed SQLite table. `unsupported_operation`: that format is not readable by the chosen engine (for example XLSX in DuckDB mode); use `--engine sqlite`. `optional_dependency_missing`: install `duckdb` in an authorized environment or choose a supported tabular/SQLite input. `resource_limit`: reduce input, lower `--max-scan-rows`, or use SQLite.

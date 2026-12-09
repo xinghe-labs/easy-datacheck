@@ -8,15 +8,50 @@ import json
 from collections import Counter, deque
 
 from .common import DataError, clipped, redact, timestamp
-from .source import DataSource, bounded_lines, text_open
+from .source import DataSource, bounded_lines
 
 LEVEL_RE = re.compile(r"\b(TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL|CRITICAL)\b", re.I)
 HEADER_RE = re.compile(r"^\s*(?:[\[{]?\d{4}(?:-\d{2}-\d{2}|/\d{2}/\d{2})[T ]|\[?(?:TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL|CRITICAL)\b)", re.I)
 EXCEPTION_RE = re.compile(r"^(?:[\w.$]*(?:Error|Exception)(?::|\b)|panic:|fatal error:|Exception in thread)")
+ACCESS_STATUS_RE = re.compile(r'"[A-Z]+\s+[^"]+"\s+(\d{3})\b')
+ID_KEYS = ("request_id", "req_id", "trace_id", "traceId", "correlation_id", "correlationId")
+ID_RE = re.compile(r"\b(?:request_id|req_id|trace_id|correlation_id)\s*[:=]\s*([^\s,;\]\"']+)")
 GROUP_CAP = 1024
 EVENT_CHARS = 8192
 JSON_LOG_KEYS = frozenset({"level", "severity", "lvl", "msg", "message", "error", "err", "stack",
                            "traceback", "exception", "ts", "time", "timestamp", "@timestamp"})
+
+
+def access_log_severity(line):
+    match = ACCESS_STATUS_RE.search(line)
+    if not match:
+        return None
+    status = int(match.group(1))
+    if 500 <= status <= 599:
+        return "ERROR"
+    if 400 <= status <= 499:
+        return "WARN"
+    if 100 <= status <= 399:
+        return "INFO"
+    return None
+
+
+def event_signature(event):
+    return clipped(" | ".join(event["first"] + list(event["last"])), 2048)
+
+
+def extract_ids_from_text(text):
+    return {match.group(1) for match in ID_RE.finditer(text)}
+
+
+def extract_ids_from_payload(payload):
+    ids = set()
+    for key in ID_KEYS:
+        value = payload.get(key)
+        if value not in (None, ""):
+            ids.add(str(value))
+    return ids
+
 
 
 def json_text(value):
@@ -83,7 +118,7 @@ class LogReader:
 
     def _events(self, source):
         current = None
-        with text_open(source.path, source.encoding) as stream:
+        with source.open_text() as stream:
             for line in bounded_lines(stream):
                 if self.lines >= self.max_lines:
                     self.truncated = True
@@ -115,12 +150,18 @@ class LogReader:
                     if not line.strip():
                         continue
                     level = LEVEL_RE.search(line)
-                    severity = level.group(1).upper() if level else "ERROR" if is_exception or is_traceback else "UNKNOWN"
+                    if level:
+                        severity = level.group(1).upper()
+                    elif is_exception or is_traceback:
+                        severity = "ERROR"
+                    else:
+                        severity = access_log_severity(line) or "UNKNOWN"
                     severity = {"WARNING": "WARN", "CRITICAL": "FATAL"}.get(severity, severity)
                     current = {"severity": severity, "time": timestamp(line), "text": "", "first": [],
                                "last": deque(maxlen=8), "traceback": False, "stack": False, "terminal": False,
                                "grep_match": self.grep is None, "sample_truncated": False,
-                               "go_stack": line.startswith(("panic:", "fatal error:")), "chain": False}
+                               "go_stack": line.startswith(("panic:", "fatal error:")), "chain": False,
+                               "ids": set(), "root_cause": None}
                 if line.startswith(("During handling", "The above exception")):
                     current["chain"] = True
                     current["terminal"] = False
@@ -133,6 +174,9 @@ class LogReader:
                     current["terminal"] = True
                     if current["severity"] == "UNKNOWN":
                         current["severity"] = "ERROR"
+                if line.lstrip().startswith("Caused by:"):
+                    current["root_cause"] = line.lstrip()[len("Caused by:"):].strip() or None
+                current["ids"].update(extract_ids_from_text(line))
                 if self.grep and self.grep.search(line):
                     current["grep_match"] = True
                 available = EVENT_CHARS - len(current["text"])
@@ -190,7 +234,10 @@ class LogReader:
         event = {"severity": severity, "time": time, "text": text[:EVENT_CHARS], "first": [],
                  "last": deque(maxlen=8), "traceback": False, "stack": False, "terminal": False,
                  "grep_match": self.grep is None or any(self.grep.search(item) for item in lines),
-                 "sample_truncated": len(text) > EVENT_CHARS, "go_stack": False, "chain": False}
+                 "sample_truncated": len(text) > EVENT_CHARS, "go_stack": False, "chain": False,
+                 "ids": extract_ids_from_payload(payload), "root_cause": None}
+        for item in lines:
+            event["ids"].update(extract_ids_from_text(item))
         for item in lines:
             normalized = canonical(item)
             if normalized:
@@ -210,6 +257,19 @@ def time_filter(value, name):
     return timestamp(value)
 
 
+def _trace_match(event, trace):
+    if trace in event["ids"]:
+        return True
+    return re.search(r"\b" + re.escape(trace) + r"\b", event["text"]) is not None
+
+
+def _root_cause(value, redact_secrets):
+    if value is None:
+        return None
+    text = clipped(value.strip(), 512)
+    return canonical(text) if redact_secrets else text
+
+
 def analyze_logs(source, args, profile=False):
     if source.format != "log":
         raise DataError("unsupported_operation", "logs expects .log/.txt (optionally .gz).")
@@ -226,30 +286,56 @@ def analyze_logs(source, args, profile=False):
     until = time_filter(getattr(args, "until", None), "--until")
     if since and until and time_key(since) > time_key(until):
         raise DataError("invalid_time", "--since must be before or equal to --until.")
-    levels = {value.strip().upper() for value in getattr(args, "level", "ERROR,FATAL").split(",")}
-    levels = {{"WARNING": "WARN", "CRITICAL": "FATAL"}.get(value, value) for value in levels}
+    trace = getattr(args, "trace", None)
+    level_arg = getattr(args, "level", None)
+    if level_arg is None:
+        levels = {"TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL", "UNKNOWN"} if trace is not None else {"ERROR", "FATAL"}
+    else:
+        levels = {value.strip().upper() for value in level_arg.split(",")}
+        levels = {{"WARNING": "WARN", "CRITICAL": "FATAL"}.get(value, value) for value in levels}
     if not levels <= {"TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL", "UNKNOWN"}:
         raise DataError("invalid_level", "Unknown severity in --level.")
+    redact_secrets = getattr(args, "redact", True)
     reader = LogReader(sources, args.max_scan_rows, grep)
     severities, groups = Counter(), {}
     first = last = None
     events = matched = 0
     approximate = False
-    for event in reader.events():
+    first_error = None
+    first_error_untimed = None
+    timeline = []
+    for order, event in enumerate(reader.events()):
         events += 1
         severities[event["severity"]] += 1
         time = event["time"]
         if time:
             first = min(first, time, key=time_key) if first else time
             last = max(last, time, key=time_key) if last else time
+        if event["severity"] in ("ERROR", "FATAL"):
+            candidate = {"severity": event["severity"], "time": time,
+                         "signature": event_signature(event),
+                         "sample": redact(event["text"].strip()) if redact_secrets else event["text"].strip(),
+                         "sample_truncated": event["sample_truncated"]}
+            if time:
+                if first_error is None or time_key(time) < time_key(first_error["time"]):
+                    first_error = candidate
+            elif first_error_untimed is None:
+                first_error_untimed = candidate
         if event["severity"] not in levels:
             continue
         if since and (not time or time_key(time) < time_key(since)) or until and (not time or time_key(time) > time_key(until)):
             continue
         if not event["grep_match"] and not (grep and grep.search(event["text"])):
             continue
+        if trace is not None and not _trace_match(event, trace):
+            continue
         matched += 1
-        signature = clipped(" | ".join(event["first"] + list(event["last"])), 2048)
+        if trace is not None:
+            timeline.append((order, {"severity": event["severity"], "time": time,
+                                     "signature": event_signature(event),
+                                     "sample": redact(event["text"].strip()) if redact_secrets else event["text"].strip(),
+                                     "sample_truncated": event["sample_truncated"]}))
+        signature = event_signature(event)
         if signature not in groups:
             count = error = 0
             if len(groups) >= GROUP_CAP:
@@ -259,13 +345,18 @@ def analyze_logs(source, args, profile=False):
             sample = event["text"].strip()
             groups[signature] = {"signature": signature, "severity": event["severity"], "count": count,
                                  "max_count_error": error, "first_seen": time, "last_seen": time,
-                                 "sample": redact(sample) if getattr(args, "redact", True) else sample,
+                                 "sample": redact(sample) if redact_secrets else sample,
                                  "sample_truncated": event["sample_truncated"]}
         group = groups[signature]
         group["count"] += 1
+        root_cause = _root_cause(event["root_cause"], redact_secrets)
+        if root_cause is not None:
+            group["root_cause"] = root_cause
         if time:
             group["first_seen"] = min(group["first_seen"], time, key=time_key) if group["first_seen"] else time
             group["last_seen"] = max(group["last_seen"], time, key=time_key) if group["last_seen"] else time
+    if first_error is None:
+        first_error = first_error_untimed
     top = args.top_k if profile else min(args.top, args.limit)
     result = {**source.metadata(), "line_count": None if reader.truncated else reader.lines,
               "scanned_lines": reader.lines, "truncated": reader.truncated, "event_count": events,
@@ -273,7 +364,15 @@ def analyze_logs(source, args, profile=False):
               "severity_counts": dict(severities), "oversized_lines": reader.oversized_lines,
               "groups_approximate": approximate, "groups_truncated": len(groups) > top,
               "groups": sorted(groups.values(), key=lambda value: (-value["count"], value["signature"]))[:top],
-              "redacted": getattr(args, "redact", True)}
+              "first_error": first_error,
+              "redacted": redact_secrets}
+    if trace is not None:
+        timed = sorted((item for item in timeline if item[1]["time"] is not None),
+                       key=lambda item: (time_key(item[1]["time"]), item[0]))
+        untimed = [item for item in timeline if item[1]["time"] is None]
+        ordered = [entry for _, entry in timed] + [entry for _, entry in untimed]
+        result["trace_id"] = trace
+        result["trace_timeline"] = ordered[:args.limit]
     if extra_sources:
         result["extra_paths"] = [str(item.path) for item in extra_sources]
         for extra in extra_sources:

@@ -1,11 +1,27 @@
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 
-from support import CliCase
+from support import CLI, CliCase
 
 
 class TestDiff(CliCase):
+    def run_diff(self, *arguments, expected=0):
+        env = dict(os.environ, PYTHONIOENCODING="ascii", TMPDIR=str(self.directory),
+                   TEMP=str(self.directory), TMP=str(self.directory))
+        run = subprocess.run([sys.executable, "-B", str(CLI), "diff", *map(str, arguments)],
+                             cwd=self.directory, capture_output=True, encoding="utf-8",
+                             env=env, timeout=20)
+        self.assertEqual(run.returncode, expected, run.stderr + "\n" + run.stdout)
+        payload = json.loads(run.stdout)
+        self.assertEqual(payload["ok"], expected in (0, 1))
+        if expected in (0, 1):
+            self.assertEqual(run.stderr, "")
+        return payload, run
+
     def test_schema_and_row_count_diff(self):
         left = self.write('left.csv', 'id,name,age\n1,A,10\n2,B,20\n')
         right = self.write('right.csv', 'id,name,score\n1,A,1.5\n2,B,2.5\n3,C,3.5\n')
@@ -112,6 +128,100 @@ class TestDiff(CliCase):
         result, _ = self.invoke('diff', left, right, '--key', 'id', '--cell-chars', '40')
         self.assertEqual(result['rows_changed_count'], 1)
         self.assertEqual(result['rows_changed'][0]['changed_columns'], ['body'])
+
+    def test_trim_and_ignore_case_comparisons(self):
+        left = self.write('l_trim.csv', 'id,name\n1, Alice \n2,BOB\n')
+        right = self.write('r_trim.csv', 'id,name\n1,Alice\n2,bob\n')
+        result, _ = self.invoke('diff', left, right, '--key', 'id')
+        self.assertEqual(result['rows_changed_count'], 2)
+        result, _ = self.invoke('diff', left, right, '--key', 'id', '--trim')
+        self.assertEqual(result['rows_changed_count'], 1)
+        self.assertEqual(result['rows_changed'][0]['key'], '2')
+        result, _ = self.invoke('diff', left, right, '--key', 'id', '--ignore-case')
+        self.assertEqual(result['rows_changed_count'], 1)
+        self.assertEqual(result['rows_changed'][0]['key'], '1')
+        result, _ = self.invoke('diff', left, right, '--key', 'id', '--trim', '--ignore-case')
+        self.assertEqual(result['rows_changed_count'], 0)
+        self.assertEqual(result['rows_changed'], [])
+
+    def test_float_tolerance(self):
+        left = self.write('l_float.csv', 'id,amount\n1,10.0\n2,20.0\n')
+        right = self.write('r_float.csv', 'id,amount\n1,10.05\n2,25.0\n')
+        result, _ = self.invoke('diff', left, right, '--key', 'id')
+        self.assertEqual(result['rows_changed_count'], 2)
+        result, _ = self.invoke('diff', left, right, '--key', 'id', '--float-tol', '0.1')
+        self.assertEqual(result['rows_changed_count'], 1)
+        self.assertEqual(result['rows_changed'][0]['key'], '2')
+        self.assertIn('amount', result['rows_changed'][0]['changed_columns'])
+        result, _ = self.invoke('diff', left, right, '--key', 'id', '--float-tol', '5')
+        self.assertEqual(result['rows_changed_count'], 0)
+
+    def test_float_tolerance_rejects_negative_and_non_finite(self):
+        left = self.write('l_bad_tol.csv', 'id,amount\n1,10.0\n')
+        right = self.write('r_bad_tol.csv', 'id,amount\n1,10.0\n')
+        for value in ('-1', 'nan', 'inf', '-inf'):
+            with self.subTest(value=value):
+                result, _ = self.invoke('diff', left, right, '--key', 'id', '--float-tol=' + value, ok=False)
+                self.assertEqual(result['error']['code'], 'invalid_arguments')
+                self.assertIn('non-negative finite', result['error']['message'])
+
+    def test_ignore_columns_exact_and_glob(self):
+        left = self.write('l_ignore.csv', 'id,updated_at,created_ts,name\n1,2026-01-01,2026-01-01,a\n')
+        right = self.write('r_ignore.csv', 'id,updated_at,created_ts,name\n1,2026-02-02,2026-02-02,b\n')
+        result, _ = self.invoke('diff', left, right, '--key', 'id')
+        self.assertEqual(result['rows_changed_count'], 1)
+        self.assertEqual(set(result['rows_changed'][0]['changed_columns']),
+                         {'updated_at', 'created_ts', 'name'})
+        result, _ = self.invoke('diff', left, right, '--key', 'id', '--ignore-columns', 'updated_at,*_ts')
+        self.assertEqual(result['ignored_columns'], ['updated_at', 'created_ts'])
+        self.assertEqual(result['rows_changed'][0]['changed_columns'], ['name'])
+        result, _ = self.invoke('diff', left, right, '--key', 'id',
+                                '--ignore-columns', 'updated_at,created_ts,name')
+        self.assertEqual(result['rows_changed_count'], 0)
+
+    def test_drift_numeric_and_categorical_psi(self):
+        left = self.write('l_drift.csv', 'id,amount,region\n' + ''.join(
+            '%d,%d,A\n' % (i, i) for i in range(1, 11)))
+        right = self.write('r_drift.csv', 'id,amount,region\n' + ''.join(
+            '%d,%d,B\n' % (i, i * 10 + 100) for i in range(1, 11)))
+        result, _ = self.invoke('diff', left, right, '--drift')
+        self.assertTrue(result['drift_detected'])
+        self.assertEqual(result['drift_severity'], 'major')
+        entries = {entry['column']: entry for entry in result['distribution_drift']}
+        self.assertEqual(entries['amount']['kind'], 'numeric')
+        self.assertEqual(entries['amount']['severity'], 'major')
+        self.assertGreaterEqual(entries['amount']['psi'], 0.25)
+        self.assertEqual(entries['region']['kind'], 'categorical')
+        self.assertEqual(entries['region']['new_categories'], ['B'])
+        self.assertEqual(entries['region']['removed_categories'], ['A'])
+        self.assertEqual(result['distribution_drift'], sorted(
+            result['distribution_drift'], key=lambda entry: -entry['psi']))
+
+    def test_drift_ignores_columns_and_secret_categories(self):
+        left = self.write('l_drift_ignore.csv', 'id,region,token\n1,A,aaa\n2,A,bbb\n')
+        right = self.write('r_drift_ignore.csv', 'id,region,token\n1,B,ccc\n2,B,ddd\n')
+        result, _ = self.invoke('diff', left, right, '--drift', '--ignore-columns', 'region')
+        columns = {entry['column'] for entry in result['distribution_drift']}
+        self.assertNotIn('region', columns)
+        secret = next(entry for entry in result['distribution_drift'] if entry['column'] == 'token')
+        self.assertTrue(secret['categories_redacted'])
+        self.assertNotIn('new_categories', secret)
+        self.assertNotIn('removed_categories', secret)
+
+    def test_fail_on_drift_exit_codes(self):
+        left = self.write('l_fail.csv', 'id,region\n' + ''.join('%d,A\n' % i for i in range(1, 11)))
+        right = self.write('r_fail.csv', 'id,region\n' + ''.join('%d,B\n' % i for i in range(1, 11)))
+        payload, run = self.run_diff(left, right, '--fail-on-drift', 'any', expected=1)
+        self.assertEqual(payload['drift_severity'], 'major')
+        self.assertIn('"ok":true', run.stdout)
+        self.assertEqual(run.stderr, '')
+        payload, _ = self.run_diff(left, right, '--fail-on-drift', 'major', expected=1)
+        self.assertEqual(payload['drift_severity'], 'major')
+        same = self.write('same_fail.csv', 'id,region\n' + ''.join('%d,A\n' % i for i in range(1, 11)))
+        payload, run = self.run_diff(left, same, '--fail-on-drift', 'any')
+        self.assertEqual(payload['drift_severity'], 'none')
+        self.assertFalse(payload['drift_detected'])
+        self.assertEqual(run.stderr, '')
 
     def test_keyed_diff_enforces_memory_budget(self):
         from unittest.mock import patch

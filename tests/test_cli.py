@@ -27,6 +27,12 @@ class TestCli(unittest.TestCase):
         self.assertFalse(payload["output_truncated"])
         self.assertIsInstance(payload["optional_accelerators"]["duckdb"]["available"], bool)
 
+    def test_version_flag(self) -> None:
+        run = subprocess.run([sys.executable, "-B", str(CLI), "--version"], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stderr, "")
+        self.assertRegex(run.stdout.strip(), r"^easy-datacheck \d+\.\d+\.\d+$")
+
     def test_doctor_optional_accelerator_probe(self) -> None:
         for spec, available in ((None, False), (object(), True)):
             with self.subTest(available=available):
