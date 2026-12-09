@@ -57,7 +57,7 @@ class CliCase(unittest.TestCase):
         self.assertEqual(payload["ok"], ok)
         if ok:
             self.assertEqual(stderr, "")
-        return payload, SimpleNamespace(stdout=stdout, stderr=stderr)
+        return payload, SimpleNamespace(stdout=stdout, stderr=stderr, returncode=run.returncode)
 
     def database(self, name="fixture.db"):
         path = self.directory / name

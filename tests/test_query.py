@@ -443,7 +443,7 @@ class TestQuery(CliCase):
         self.assertEqual(result["rows"], [{"n": 2}])
         self.assertTrue(any(sql.startswith('CREATE VIEW data ') for sql in statements))
         self.assertTrue(any(sql.startswith('CREATE VIEW data_2 ') for sql in statements))
-        self.assertEqual(result["tables_loaded"], {"data": str(self.csv), "data_2": str(extra)})
+        self.assertEqual(result["tables_loaded"], {"data": str(self.csv.resolve()), "data_2": str(extra.resolve())})
 
     def test_duckdb_sqlite_gz_attaches_extracted_snapshot(self):
         from lib.query import _query_duckdb
@@ -610,8 +610,6 @@ class TestQuery(CliCase):
     def test_sqlite_warning_is_handled_as_sql_error(self):
         with closing(sqlite3.connect(':memory:')) as connection:
             class WarningConnection:
-                def setlimit(self, *args):
-                    pass
                 def set_authorizer(self, callback):
                     pass
                 def set_progress_handler(self, *args):
