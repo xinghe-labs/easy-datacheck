@@ -241,16 +241,38 @@ class TestDiff(CliCase):
         self.assertEqual(payload['drift_severity'], 'insufficient_sample')
         self.assertEqual(run.stderr, '')
 
-    def test_keyed_diff_enforces_memory_budget(self):
+    def test_keyed_diff_spills_to_disk_past_the_memory_budget(self):
+        from types import SimpleNamespace
         from unittest.mock import patch
-        left = self.write('l_mem.csv', 'id,v\n1,hello\n2,world\n')
-        right = self.write('r_mem.csv', 'id,v\n1,hello\n2,world\n')
+
+        from lib.diff import diff_sources
+        from lib.source import DataSource
+
+        left = self.write('l_mem.jsonl',
+                          '{"id":1,"v":"a"}\n{"id":2,"v":"b"}\n{"id":3,"v":"c"}\n')
+        right = self.write('r_mem.jsonl',
+                           '{"id":2,"v":"B"}\n{"id":3,"v":"c"}\n{"id":4,"v":"d"}\n')
+        args = SimpleNamespace(table_left=None, table_right=None, key='id', max_scan_rows=100,
+                               limit=10, cell_chars=200)
         with patch('lib.diff.DIFF_BYTES', 64):
-            from lib.common import DataError
-            from lib.diff import diff_sources
-            from lib.source import DataSource
-            from types import SimpleNamespace
-            args = SimpleNamespace(table_left=None, table_right=None, key='id', max_scan_rows=100, limit=10, cell_chars=200)
-            with self.assertRaises(DataError) as ctx:
-                diff_sources(DataSource(left), DataSource(right), args)
-            self.assertEqual(ctx.exception.code, 'resource_limit')
+            result = diff_sources(DataSource(left), DataSource(right), args)
+        self.assertEqual(result['key_store'], 'disk')
+        self.assertEqual(result['keys_added'], [4])
+        self.assertEqual(result['keys_removed'], [1])
+        self.assertEqual(result['rows_changed_count'], 1)
+        self.assertEqual(result['rows_changed'][0]['key'], 2)
+        self.assertEqual(result['rows_changed'][0]['changed_columns'], ['v'])
+        self.assertEqual(result['rows_changed'][0]['right']['v'], 'B')
+        self.assertEqual(result['duplicate_key_rows_left'], 0)
+
+    def test_keyed_diff_reports_memory_store_and_cleans_up(self):
+        import glob
+        import os
+
+        left = self.write('l_keep.csv', 'id,v\n1,a\n2,b\n')
+        right = self.write('r_keep.csv', 'id,v\n1,a\n2,B\n')
+        payload, _ = self.run_diff(left, right, '--key', 'id')
+        self.assertEqual(payload['key_store'], 'memory')
+        self.assertEqual(payload['rows_changed_count'], 1)
+        leftovers = glob.glob(os.path.join(os.environ.get('TEMP', ''), 'easy-datacheck-keys-*.sqlite'))
+        self.assertEqual(leftovers, [])

@@ -5,7 +5,10 @@ import fnmatch
 import hashlib
 import json
 import math
+import os
 import random
+import sqlite3
+import tempfile
 from contextlib import closing
 
 from .common import DataError, is_secret_name, sanitize, typed
@@ -59,6 +62,131 @@ def _row_memory(preview, digests, numerics=None):
             + len(preview) * 96 + len(digests) * 64 + len(numerics or {}) * 64 + 128)
 
 
+class _KeyStore:
+    """Keyed rows for ``--key``, in memory until they outgrow ``DIFF_BYTES``.
+
+    Keyed diffs used to raise ``resource_limit`` at 64 MiB, which a wide table
+    reaches quickly. Past the budget the rows spill to a temporary SQLite file
+    instead, so the diff keeps bounded memory and the same results.
+    """
+
+    def __init__(self, byte_budget=None):
+        self.byte_budget = DIFF_BYTES if byte_budget is None else byte_budget
+        self.retained_bytes = 0
+        self.sequence = 0
+        self.rows = {"left": {}, "right": {}}
+        self.connection = None
+        self.path = None
+
+    @property
+    def mode(self):
+        return "memory" if self.connection is None else "disk"
+
+    def add(self, side, key_text, entry, cost):
+        if self.connection is None:
+            bucket = self.rows[side]
+            if key_text in bucket:
+                return False
+            self.sequence += 1
+            bucket[key_text] = dict(entry, seq=self.sequence)
+            self.retained_bytes += cost
+            if self.retained_bytes > self.byte_budget:
+                self._spill()
+            return True
+        self.sequence += 1
+        cursor = self._insert(side, key_text, dict(entry, seq=self.sequence))
+        self.retained_bytes += cost
+        return cursor.rowcount == 1
+
+    def _connect(self):
+        handle, path = tempfile.mkstemp(prefix="easy-datacheck-keys-", suffix=".sqlite")
+        os.close(handle)
+        connection = sqlite3.connect(path)
+        connection.execute("PRAGMA journal_mode=OFF")
+        connection.execute("PRAGMA synchronous=OFF")
+        connection.execute("PRAGMA temp_store=MEMORY")
+        connection.execute("PRAGMA cache_size=-8192")
+        connection.execute(
+            "CREATE TABLE keys (side TEXT NOT NULL, seq INTEGER NOT NULL, key TEXT NOT NULL,"
+            " display TEXT, preview TEXT NOT NULL, digests TEXT NOT NULL, numerics TEXT NOT NULL,"
+            " PRIMARY KEY (side, key))")
+        connection.isolation_level = None
+        connection.execute("BEGIN IMMEDIATE")
+        self.connection = connection
+        self.path = path
+
+    def _spill(self):
+        self._connect()
+        pending = [(side, key_text, entry)
+                   for side in ("left", "right")
+                   for key_text, entry in self.rows[side].items()]
+        self.rows = {"left": {}, "right": {}}
+        for side, key_text, entry in pending:
+            self._insert(side, key_text, entry)
+
+    def _insert(self, side, key_text, entry):
+        return self.connection.execute(
+            "INSERT OR IGNORE INTO keys(side, seq, key, display, preview, digests, numerics)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (side, entry["seq"], key_text,
+             None if entry["key"] is None else json.dumps(entry["key"], ensure_ascii=False),
+             json.dumps(entry["preview"], ensure_ascii=False),
+             json.dumps({name: digest.hex() for name, digest in entry["digests"].items()}),
+             json.dumps(entry["numerics"], ensure_ascii=False)))
+
+    @staticmethod
+    def _entry(display, preview, digests, numerics):
+        return {"key": None if display is None else json.loads(display),
+                "preview": json.loads(preview),
+                "digests": {name: bytes.fromhex(value) for name, value in json.loads(digests).items()},
+                "numerics": json.loads(numerics)}
+
+    def matches(self):
+        """Yield ``(left_entry, right_entry)`` for keys present on both sides."""
+        if self.connection is None:
+            right = self.rows["right"]
+            for key_text, entry in self.rows["left"].items():
+                other = right.get(key_text)
+                if other is not None:
+                    yield entry, other
+            return
+        cursor = self.connection.execute(
+            "SELECT l.display, l.preview, l.digests, l.numerics, r.preview, r.digests, r.numerics"
+            " FROM keys AS l JOIN keys AS r ON r.key = l.key"
+            " WHERE l.side = 'left' AND r.side = 'right' ORDER BY l.seq")
+        for display, preview, digests, numerics, right_preview, right_digests, right_numerics in cursor:
+            yield (self._entry(display, preview, digests, numerics),
+                   self._entry(None, right_preview, right_digests, right_numerics))
+
+    def only(self, side):
+        """Yield entries whose key exists on ``side`` but not on the other one."""
+        other_side = "right" if side == "left" else "left"
+        if self.connection is None:
+            other = self.rows[other_side]
+            for key_text, entry in self.rows[side].items():
+                if key_text not in other:
+                    yield entry
+            return
+        cursor = self.connection.execute(
+            "SELECT k.display FROM keys AS k WHERE k.side = ? AND NOT EXISTS ("
+            "SELECT 1 FROM keys AS o WHERE o.side = ? AND o.key = k.key) ORDER BY k.seq",
+            (side, other_side))
+        for (display,) in cursor:
+            yield {"key": None if display is None else json.loads(display)}
+
+    def close(self):
+        if self.connection is None:
+            return
+        self.connection.close()
+        self.connection = None
+        if self.path:
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+            self.path = None
+
+
 def _new_stats():
     return {"types": set(), "nulls": 0, "present": 0, "numeric_sample": [],
             "numeric_seen": 0, "rng": random.Random(42), "categories": {}}
@@ -98,16 +226,14 @@ def _drift_category(item, name, raw, cell_chars):
         categories[key] = [1, display]
 
 
-def _scan(source, max_scan_rows, key=None, cell_chars=200, byte_budget=DIFF_BYTES,
-          trim=False, ignore_case=False, float_tol=None, drift=False):
+def _scan(source, max_scan_rows, key=None, cell_chars=200, trim=False, ignore_case=False,
+          float_tol=None, drift=False, store=None, side="left"):
     columns = []
     seen = set()
     stats = {}
-    rows = {} if key else None
     count = 0
     truncated = False
     duplicate_keys = 0
-    retained_bytes = 0
     with closing(source.rows()) as iterator:
         for row in iterator:
             if count >= max_scan_rows:
@@ -137,9 +263,6 @@ def _scan(source, max_scan_rows, key=None, cell_chars=200, byte_budget=DIFF_BYTE
                 key_value = row.get(key)
                 _, key_norm = typed(key_value)
                 key_text = json.dumps(key_norm, ensure_ascii=False, sort_keys=True)
-                if key_text in rows:
-                    duplicate_keys += 1
-                    continue
                 preview = sanitize(row, cell_chars)
                 digests = {name: _value_digest(row.get(name), trim=trim, ignore_case=ignore_case)
                            for name in row.keys()}
@@ -149,20 +272,19 @@ def _scan(source, max_scan_rows, key=None, cell_chars=200, byte_budget=DIFF_BYTE
                         number = _numeric_value(row.get(name))
                         if number is not None:
                             numerics[name] = number
-                retained_bytes += _row_memory(preview, digests, numerics)
-                if retained_bytes > byte_budget:
-                    raise DataError("resource_limit", "Keyed diff exceeds the 64 MiB memory budget; lower --max-scan-rows or omit --key.")
-                rows[key_text] = {
+                entry = {
                     "key": sanitize(key_value, cell_chars) if key_norm is not None else None,
                     "preview": preview,
                     "digests": digests,
                     "numerics": numerics,
                 }
+                if not store.add(side, key_text, entry, _row_memory(preview, digests, numerics)):
+                    duplicate_keys += 1
     for name in list(source.columns):
         if name not in seen:
             columns.append(name)
             stats[name] = _new_stats()
-    return columns, stats, count, truncated, rows, duplicate_keys, retained_bytes
+    return columns, stats, count, truncated, duplicate_keys
 
 
 def _type_name(info):
@@ -300,18 +422,25 @@ def diff_sources(left, right, args):
     if right.format == "sqlite":
         with readonly_database(right.path) as connection:
             right.table = choose_table(connection, args.table_right)
+    store = _KeyStore() if args.key else None
+    try:
+        return _compare_sources(left, right, args, store)
+    finally:
+        if store is not None:
+            store.close()
 
+
+def _compare_sources(left, right, args, store):
     want_drift = bool(getattr(args, "drift", False) or getattr(args, "fail_on_drift", None))
-    left_columns, left_stats, left_rows, left_truncated, left_map, left_dups, left_bytes = _scan(
+    left_columns, left_stats, left_rows, left_truncated, left_dups = _scan(
         left, args.max_scan_rows, key=args.key, cell_chars=args.cell_chars,
         trim=bool(getattr(args, "trim", False)), ignore_case=bool(getattr(args, "ignore_case", False)),
-        float_tol=getattr(args, "float_tol", None), drift=want_drift,
+        float_tol=getattr(args, "float_tol", None), drift=want_drift, store=store, side="left",
     )
-    right_columns, right_stats, right_rows, right_truncated, right_map, right_dups, _ = _scan(
+    right_columns, right_stats, right_rows, right_truncated, right_dups = _scan(
         right, args.max_scan_rows, key=args.key, cell_chars=args.cell_chars,
-        byte_budget=max(1, DIFF_BYTES - left_bytes),
         trim=bool(getattr(args, "trim", False)), ignore_case=bool(getattr(args, "ignore_case", False)),
-        float_tol=getattr(args, "float_tol", None), drift=want_drift,
+        float_tol=getattr(args, "float_tol", None), drift=want_drift, store=store, side="right",
     )
 
     left_set = set(left_columns)
@@ -363,18 +492,14 @@ def diff_sources(left, right, args):
     if args.key:
         if args.key not in left_set or args.key not in right_set:
             raise DataError("unknown_column", "Key column must exist in both inputs: " + args.key)
-        added_keys = [right_map[k]["key"] for k in right_map.keys() if k not in left_map]
-        removed_keys = [left_map[k]["key"] for k in left_map.keys() if k not in right_map]
+        added_keys = [entry["key"] for entry in store.only("right")]
+        removed_keys = [entry["key"] for entry in store.only("left")]
         changed = []
         changed_count = 0
         shared = [name for name in common if name != args.key and name not in ignored]
         null_digest = _value_digest(None)
         float_tol = getattr(args, "float_tol", None)
-        for key_text in left_map.keys():
-            if key_text not in right_map:
-                continue
-            left_entry = left_map[key_text]
-            right_entry = right_map[key_text]
+        for left_entry, right_entry in store.matches():
             left_digests = left_entry["digests"]
             right_digests = right_entry["digests"]
             diffs = []
@@ -402,6 +527,7 @@ def diff_sources(left, right, args):
                     })
         result.update({
             "key_column": args.key,
+            "key_store": store.mode,
             "keys_added": added_keys[:args.limit],
             "keys_removed": removed_keys[:args.limit],
             "keys_added_count": len(added_keys),
