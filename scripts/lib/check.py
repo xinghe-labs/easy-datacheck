@@ -8,7 +8,7 @@ import re
 from contextlib import closing
 from pathlib import Path
 
-from .common import DataError, is_secret_name, sanitize, typed
+from .common import DataError, clipped, is_secret_name, sanitize, typed
 from .profile import tabular_profile
 
 RULES_MAX_BYTES = 1024 * 1024
@@ -20,6 +20,16 @@ CHECK_NAMES = frozenset((
     "regex", "allowed", "required_columns", "min_rows", "max_rows",
 ))
 ROW_CHECKS = frozenset(("not_null", "unique", "max_null_rate", "type", "min", "max", "regex", "allowed"))
+# Formats whose column set is fixed by a header or result description, so a rule
+# column missing from it can never appear in a later row. JSONL/JSON keys are
+# discovered row by row and are therefore validated after the scan instead.
+FIXED_COLUMN_FORMATS = frozenset(("csv", "tsv", "xlsx", "sqlite", "parquet"))
+COLUMN_PREVIEW = 20
+MISSING_RULE_PREVIEW = 2
+# Error messages are clipped to common.DEFAULT_CELL (200) characters on output,
+# so the unknown-column report must fit that budget and clip itself first.
+MESSAGE_BUDGET = 190
+_NO_ROW = object()
 
 
 def _invalid(index, message):
@@ -254,6 +264,59 @@ def load_rules(args):
     if not raw_rules:
         raise DataError("invalid_rule", "Rules file must contain at least one rule.")
     return [_normalize_rule(raw, index) for index, raw in enumerate(raw_rules, 1)]
+
+
+def _ordered_columns(*groups):
+    """Merge column groups into one order-preserving, duplicate-free list."""
+    seen, ordered = set(), []
+    for group in groups:
+        for column in group:
+            if column not in seen:
+                seen.add(column)
+                ordered.append(column)
+    return ordered
+
+
+def _column_preview(columns, budget):
+    """Render available column names within a character budget."""
+    if not columns:
+        return "(none)"
+    shown, used = [], 0
+    for column in columns[:COLUMN_PREVIEW]:
+        piece = column if not shown else ", " + column
+        if used + len(piece) > budget:
+            break
+        shown.append(column)
+        used += len(piece)
+    if not shown:
+        return "(" + str(len(columns)) + " columns, names too long to list)"
+    text = ", ".join(shown)
+    remaining = len(columns) - len(shown)
+    if remaining:
+        marker = " (and " + str(remaining) + " more column" + ("s" if remaining != 1 else "") + ")"
+        text = text + marker if len(text) + len(marker) <= budget else text + " ..."
+    return text
+
+
+def _unknown_rule_columns(rules, columns):
+    """Return (index, check, column) for every row rule naming an absent column."""
+    known = set(columns)
+    return [(index, rule["check"], rule["column"])
+            for index, rule in enumerate(rules, 1)
+            if rule.get("column") is not None and rule["column"] not in known]
+
+
+def _unknown_column_error(missing, columns):
+    details = ["Rule " + str(index) + " (" + name + "): unknown column "
+               + json.dumps(clipped(column, 60), ensure_ascii=False)
+               for index, name, column in missing[:MISSING_RULE_PREVIEW]]
+    if len(missing) > MISSING_RULE_PREVIEW:
+        details.append(str(len(missing) - MISSING_RULE_PREVIEW)
+                       + " more rule(s) reference unknown columns")
+    head = "; ".join(details)
+    prefix = ". Available columns: "
+    return DataError("invalid_rule", head + prefix
+                     + _column_preview(columns, max(32, MESSAGE_BUDGET - len(head) - len(prefix))))
 
 
 def _digest(kind, value):
@@ -498,15 +561,29 @@ def check_source(source, args):
     truncated = False
     observed = set()
     with closing(source.rows()) as iterator:
-        for row in iterator:
+        # The first row materializes the column set (header for CSV/TSV/XLSX/
+        # SQLite/Parquet, observed keys for JSONL/JSON) before any rule runs.
+        pending = next(iterator, _NO_ROW)
+        columns = _ordered_columns(source.columns)
+        unknown = _unknown_rule_columns(rules, columns)
+        if unknown and source.format in FIXED_COLUMN_FORMATS:
+            raise _unknown_column_error(unknown, columns)
+        while pending is not _NO_ROW:
             if scanned >= max_scan_rows:
                 truncated = True
                 break
             scanned += 1
-            observed.update(row.keys())
+            observed.update(pending.keys())
             for state, rule in zip(states, rules):
-                _evaluate_row(state, rule, row, scanned, max_examples, cell_chars)
-    columns = set(source.columns) | observed
+                _evaluate_row(state, rule, pending, scanned, max_examples, cell_chars)
+            pending = next(iterator, _NO_ROW)
+    columns = _ordered_columns(source.columns, observed)
+    if unknown and not truncated:
+        # JSONL/JSON keys can appear after the first row; only a column that was
+        # never observed in the scanned window is a rule error.
+        unknown = _unknown_rule_columns(rules, columns)
+        if unknown:
+            raise _unknown_column_error(unknown, columns)
     for state, rule in zip(states, rules):
         _finalize(state, rule, scanned, truncated, columns)
     failed = sum(1 for state in states if not state["passed"])

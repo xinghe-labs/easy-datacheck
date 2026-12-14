@@ -284,6 +284,173 @@ class TestCheck(CliCase):
         payload, _ = self.run_check(path, "--rule", "not_null:id", "--max-examples", "6", expected=2)
         self.assertEqual(payload["error"]["code"], "invalid_arguments")
 
+    def test_unknown_rule_columns_exit_two(self):
+        path = self.write("unknown.csv", "id,email,age\n1,a@x.com,30\n2,b@y.com,-5\n")
+        cases = {
+            "not_null:nope": "not_null",
+            "unique:nope": "unique",
+            "max_null_rate:nope:0.5": "max_null_rate",
+            "type:nope:int": "type",
+            "min:nope:0": "min",
+            "max:nope:0": "max",
+            "regex:nope:^a": "regex",
+            "allowed:nope:a,b": "allowed",
+            '{"check":"not_null","column":"nope"}': "not_null",
+            '{"name":"unique","column":"nope"}': "unique",
+        }
+        for spec, check in cases.items():
+            with self.subTest(spec=spec):
+                payload, run = self.run_check(path, "--rule", spec, expected=2)
+                self.assertEqual(payload["error"]["code"], "invalid_rule")
+                message = payload["error"]["message"]
+                self.assertIn(check, message)
+                self.assertIn('"nope"', message)
+                self.assertIn("Available columns: id, email, age", message)
+                self.assertNotIn("results", payload)
+                self.assertNotIn("passed", payload)
+                self.assertIn("invalid_rule", run.stderr)
+
+    def test_unknown_column_in_rules_file_exit_two(self):
+        path = self.write("rules-unknown.csv", "id,email\n1,a@x.com\n")
+        rules = self.write("unknown-rules.json", json.dumps([
+            {"check": "not_null", "column": "id"},
+            {"check": "unique", "column": "missing_id"},
+        ]))
+        payload, run = self.run_check(path, "--rules", rules, expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        message = payload["error"]["message"]
+        self.assertIn("Rule 2 (unique)", message)
+        self.assertIn('"missing_id"', message)
+        self.assertIn("Available columns: id, email", message)
+        self.assertIn("invalid_rule", run.stderr)
+        payload, _ = self.run_check(path, "--rules", rules, "--rule", "not_null:id", expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        wrapped = self.write("wrapped-unknown.json", json.dumps(
+            {"rules": [{"check": "type", "column": "nope", "value": "int"}]}))
+        payload, _ = self.run_check(path, "--rules", wrapped, expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        self.assertIn('"nope"', payload["error"]["message"])
+
+    def test_known_columns_keep_rule_failure_exit_one(self):
+        path = self.write("emails.csv", "id,email,age\n1,a@x.com,30\n2,b@y.com,-5\n3,,200\n")
+        payload, run = self.run_check(path, "--rule", "not_null:email", expected=1)
+        self.assertFalse(payload["passed"])
+        self.assertEqual(payload["total_rules"], 1)
+        self.assertEqual(payload["failed_rules"], 1)
+        self.assertEqual(payload["results"][0]["column"], "email")
+        self.assertEqual(payload["results"][0]["failed_rows"], 1)
+        self.assertEqual(run.stderr, "")
+        self.assertIn('"ok":true', run.stdout)
+        payload, run = self.run_check(
+            path,
+            "--rule", "not_null:id",
+            "--rule", "type:age:int",
+            "--rule", "max:age:1000",
+            "--rule", "required_columns:id,email,age",
+        )
+        self.assertTrue(payload["passed"])
+        self.assertEqual(payload["failed_rules"], 0)
+        self.assertEqual(run.stderr, "")
+
+    def test_unknown_column_message_is_bounded(self):
+        names = ["c" + str(index) for index in range(1, 26)]
+        wide = self.write("wide.csv", ",".join(names) + "\n" + ",".join(["1"] * len(names)) + "\n")
+        payload, _ = self.run_check(wide, "--rule", "not_null:nope", expected=2)
+        message = payload["error"]["message"]
+        self.assertIn("Available columns: c1, c2,", message)
+        self.assertIn("(and 5 more columns)", message)
+        self.assertLessEqual(len(message), 190)
+        self.assertNotIn("c21", message)
+        self.assertNotIn("c25", message)
+        narrow = self.write("narrow.csv", "id,email\n1,a@x.com\n")
+        payload, _ = self.run_check(narrow, "--rule", "not_null:nope", expected=2)
+        self.assertIn("Available columns: id, email", payload["error"]["message"])
+        self.assertNotIn("more column", payload["error"]["message"])
+        header_only = self.write("header-only.csv", "id,email\n")
+        payload, _ = self.run_check(header_only, "--rule", "not_null:email")
+        self.assertTrue(payload["passed"])
+        self.assertEqual(payload["scanned_rows"], 0)
+        # An input with no columns at all cannot satisfy a column rule.
+        empty = self.write("empty.jsonl", "")
+        payload, _ = self.run_check(empty, "--rule", "not_null:id", expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        self.assertIn("Available columns: (none)", payload["error"]["message"])
+        payload, _ = self.run_check(empty, "--rule", "min_rows:0")
+        self.assertTrue(payload["passed"])
+
+    def test_multiple_unknown_columns_are_summarized(self):
+        path = self.write("multi.csv", "id\n1\n")
+        arguments = []
+        for index in range(1, 8):
+            arguments.extend(("--rule", "not_null:nope" + str(index)))
+        payload, _ = self.run_check(path, *arguments, expected=2)
+        message = payload["error"]["message"]
+        self.assertIn('Rule 1 (not_null): unknown column "nope1"', message)
+        self.assertIn('Rule 2 (not_null): unknown column "nope2"', message)
+        self.assertNotIn("nope3", message)
+        self.assertIn("5 more rule(s) reference unknown columns", message)
+        self.assertNotIn("nope6", message)
+        self.assertNotIn("nope7", message)
+        self.assertIn("Available columns: id", message)
+        self.assertLessEqual(len(message), 190)
+
+    def test_unknown_column_across_input_formats(self):
+        jsonl = self.write("rows.jsonl", '{"id":1,"email":"a@x.com"}\n{"id":2,"email":"b@y.com"}\n')
+        payload, _ = self.run_check(jsonl, "--rule", "not_null:nope", expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        self.assertIn("Available columns: id, email", payload["error"]["message"])
+        payload, _ = self.run_check(jsonl, "--rule", "not_null:email")
+        self.assertTrue(payload["passed"])
+        tsv = self.write("rows.tsv", "id\temail\n1\ta@x.com\n")
+        payload, _ = self.run_check(tsv, "--rule", "unique:nope", expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        database = self.database()
+        payload, _ = self.run_check(database, "--table", "users", "--rule", "not_null:nope", expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        self.assertIn("Available columns: id, name, score", payload["error"]["message"])
+        payload, _ = self.run_check(database, "--table", "users", "--rule", "not_null:name", expected=1)
+        self.assertEqual(payload["failed_rules"], 1)
+        orders = "".join((inline_row(1, ["id", "amount"]), inline_row(2, [1, 10.5])))
+        book = self.write("book.xlsx", xlsx_bytes((("Orders", orders),)))
+        payload, _ = self.run_check(book, "--sheet", "Orders", "--rule", "type:nope:number", expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        self.assertIn("Available columns: id, amount", payload["error"]["message"])
+        payload, _ = self.run_check(book, "--sheet", "Orders", "--rule", "type:amount:number")
+        self.assertTrue(payload["passed"])
+
+    def test_jsonl_late_column_is_not_a_rule_error(self):
+        path = self.write("sparse.jsonl", '{"id":1}\n{"id":2,"email":"b@y.com"}\n')
+        payload, _ = self.run_check(path, "--rule", "not_null:id")
+        self.assertTrue(payload["passed"])
+        payload, _ = self.run_check(path, "--rule", "not_null:email", expected=1)
+        item = payload["results"][0]
+        self.assertEqual(item["column"], "email")
+        self.assertEqual(item["failed_rows"], 1)
+        self.assertEqual(payload["scanned_rows"], 2)
+        self.assertFalse(payload["passed"])
+        array = self.write("rows.json", '[{"id":1},{"id":2,"email":"b@y.com"}]')
+        payload, _ = self.run_check(array, "--rule", "not_null:email", expected=1)
+        self.assertEqual(payload["results"][0]["column"], "email")
+        payload, _ = self.run_check(array, "--rule", "not_null:nope", expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        self.assertIn("Available columns: id, email", payload["error"]["message"])
+
+    def test_unknown_column_does_not_change_aggregate_rules(self):
+        path = self.write("agg.csv", "id\n1\n2\n")
+        payload, _ = self.run_check(
+            path,
+            "--rule", "required_columns:id,nope",
+            "--rule", "min_rows:1",
+            "--rule", "max_rows:5",
+            expected=1,
+        )
+        self.assertFalse(payload["results"][0]["passed"])
+        self.assertEqual(payload["results"][0]["missing_columns"], ["nope"])
+        self.assertTrue(payload["results"][1]["passed"])
+        self.assertTrue(payload["results"][2]["passed"])
+        self.assertEqual(payload["failed_rules"], 1)
+        self.assertEqual(payload["total_rules"], 3)
+
     def test_rules_file_size_limit(self):
         path = self.write("data.csv", "id\n1\n")
         oversized = self.write("oversized-rules.json", "[" + " " * (1024 * 1024) + "]")

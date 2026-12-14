@@ -52,7 +52,7 @@ pipx install .
 | 命令 | 用途 |
 | --- | --- |
 | `profile <path>` | 推断列类型、缺失率、去重/唯一性、标准差与 p25/p75/p99、零值/负值计数、`outliers` IQR 异常计数、字符串长度、低频/高频值、值形态、建议角色和异常标记（含 `mostly_numeric`）；查看 SQLite 表/视图、主键、索引；查看日志行数和时间范围；`--strict-privacy` 隐藏值、数值范围和异常计数但保留计数 |
-| `check <path>` | 按 `--rules`（JSON 文件，最大 1 MiB）或可重复的 `--rule` 规则校验数据（`not_null`、`unique`、`max_null_rate`、`type`、`min`、`max`、`regex`、`allowed`、`required_columns`、`min_rows`、`max_rows`）；`--propose` 可从画像推断起始规则；通过退出 `0`，规则失败退出 `1`，错误退出 `2` |
+| `check <path>` | 按 `--rules`（JSON 文件，最大 1 MiB）或可重复的 `--rule` 规则校验数据（`not_null`、`unique`、`max_null_rate`、`type`、`min`、`max`、`regex`、`allowed`、`required_columns`、`min_rows`、`max_rows`）；`--propose` 可从画像推断起始规则；通过退出 `0`，规则失败退出 `1`，错误退出 `2`（规则引用不存在的列属于 `invalid_rule`，并会列出可用列） |
 | `pii <path>` | 检测符合 Luhn 的卡号、IBAN（MOD-97）、CN 身份证（MOD 11-2）、邮箱、电话、SSN 与 IPv4（表格单元格或日志行）；示例脱敏、标记 PII 命名字段；`--max-examples 0-5`、`--strict-privacy`、`--fail-on-pii`（命中即退出 `1`） |
 | `query <path>` | 执行只读 SELECT/WITH/EXPLAIN，或用筛选（`=`、`!=`、`>`、`>=`、`<`、`<=`、`~`、`!~`）、分组和聚合（`count`、`sum/avg/min/max/count:col`、`count_distinct:col`）参数查询；`--select` 支持 `!排除` 与 `*`/`?` 通配；`--also` 将额外数据挂载为 `data_2`、`data_3` 以跨文件 JOIN（需配合 `--sql`）；`--delimiter` 覆盖 CSV/TSV 分隔符；可选 `--engine auto|sqlite|duckdb` |
 | `diff <left> <right>` | 对比两份本地数据集的行列增减、类型变化、空值率漂移与按 `--key` 的行级变更预览（每行最多 20 个变更列，超出时 `changed_columns_truncated`）；`--trim`、`--ignore-case`、`--float-tol` 放宽值比较；`--delimiter-left`/`--delimiter-right` 指定分隔符；`--ignore-columns`（名称或 `fnmatch` 通配）从行级比较与漂移中排除列；`--drift` 计算 PSI/类别漂移，`--fail-on-drift`（any/moderate/major）在达到或超过阈值时退出 `1` |
@@ -64,7 +64,7 @@ pipx install .
 
 ## 结果边界与安全
 
-输出始终为 UTF-8 JSON，`--json` 显式声明此约定。成功退出码为 0；失败返回 `ok:false` 和错误代码，退出码为 2，诊断写入 stderr。`check` 例外：至少一条规则失败时退出码为 `1`，stdout 仍为 `ok:true`、`passed:false` 并按规则返回证据，stderr 保持为空。`pii --fail-on-pii` 与 `diff --fail-on-drift` 同理：命中 PII 或漂移时退出 `1`，stdout 仍为 `ok:true`，stderr 为空。所有数据源保持只读。SQLite 文件使用 `mode=ro` 连接，并开启 `query_only`；额外的语句授权检查拒绝写入、附加数据库和 PRAGMA。
+输出始终为 UTF-8 JSON，`--json` 显式声明此约定。成功退出码为 0；失败返回 `ok:false` 和错误代码，退出码为 2，诊断写入 stderr。`check` 例外：至少一条规则失败时退出码为 `1`，stdout 仍为 `ok:true`、`passed:false` 并按规则返回证据，stderr 保持为空。规则引用了输入中不存在的列属于 `invalid_rule`（退出 2、`ok:false`），不算规则失败；错误信息会列出可用列（超过 20 个时截断标注）。`pii --fail-on-pii` 与 `diff --fail-on-drift` 同理：命中 PII 或漂移时退出 `1`，stdout 仍为 `ok:true`，stderr 为空。所有数据源保持只读。SQLite 文件使用 `mode=ro` 连接，并开启 `query_only`；额外的语句授权检查拒绝写入、附加数据库和 PRAGMA。
 
 默认输出上限为 20,000 字符、单个字符串 200 字符、查询结果 50 行。`--max-chars` 限制包含换行在内的完整响应，裁剪后仍为合法 JSON。请检查 `truncated`、`output_truncated`、`row_count_is_exact` 等标志，不能把已扫描行数当成完整文件总数。
 
