@@ -13,7 +13,7 @@ python -B scripts/easy-datacheck.py profile app.log.gz --json
 
 `--max-scan-rows` defaults to 100000 (1–10000000); `--top-k` defaults to 5 (1–100). `--table` profiles that SQLite table/view in addition to listing schema. `--sheet` selects an XLSX worksheet (default: first worksheet). `--strict-privacy` replaces frequent values and numeric ranges with placeholders while keeping counts. `--delimiter` overrides the CSV/TSV separator (one character, `tab` or `\t`). SQLite schema results are capped by `--limit`. Tabular paths can be CSV/TSV/JSONL/JSON/XLSX or `.parquet` (the latter requires optional `duckdb`).
 
-Tabular results include `column_names`, `columns`, `scanned_rows`, `row_count`, `row_count_is_exact` and `truncated` (XLSX results also include the selected `sheet` and available `sheets`). When another valid row exists beyond the scan cap, `row_count` is null and `truncated` is true; at most one valid row of lookahead is used. Malformed counts are for the consumed prefix. Rows beyond the cap do not contribute statistics. An exact count means valid rows; malformed rows are reported separately.
+Tabular results include `column_names`, `columns`, `scanned_rows`, `row_count`, `row_count_is_exact` and `truncated` (XLSX results also include the selected `sheet`, available `sheets` and `error_cells`, the count of `#DIV/0!`-style cells read as null). When another valid row exists beyond the scan cap, `row_count` is null and `truncated` is true; at most one valid row of lookahead is used. Malformed counts are for the consumed prefix. Rows beyond the cap do not contribute statistics. An exact count means valid rows; malformed rows are reported separately.
 
 Column results include:
 

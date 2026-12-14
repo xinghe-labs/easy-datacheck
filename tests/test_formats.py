@@ -142,6 +142,25 @@ class TestFormats(CliCase):
         ])
         self.assertIn("ORD-1042", run.stdout)
 
+    def test_xlsx_error_cells_are_counted_and_reported(self):
+        sheet = "".join((
+            '<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c>'
+            '<c r="B1" t="inlineStr"><is><t>result</t></is></c></row>',
+            '<row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>10</v></c></row>',
+            '<row r="3"><c r="A3"><v>2</v></c><c r="B3" t="e"><v>#DIV/0!</v></c></row>',
+            '<row r="4"><c r="A4"><v>3</v></c><c r="B4" t="e"><v>#N/A</v></c></row>',
+        ))
+        path = self.write("errors.xlsx", xlsx_bytes((("Sheet1", sheet),)))
+        result, run = self.invoke("profile", path)
+        self.assertEqual(result["error_cells"], 2)
+        self.assertIn("Spreadsheet error cells", result["warnings"][0])
+        columns = {column["name"]: column for column in result["columns"]}
+        self.assertEqual(columns["result"]["null_count"], 2)
+        self.assertEqual(columns["result"]["type"], "int")
+        self.assertEqual([row["result"] for row in self.invoke("sample", path, "--n", "5")[0]["rows"]],
+                         [10, None, None])
+        self.assertNotIn('"#DIV/0!"', run.stdout)
+
     def test_xlsx_sheet_selection_and_query(self):
         shared = "".join("<si><t>%s</t></si>" % item for item in ("张三", "London"))
         people = "".join((

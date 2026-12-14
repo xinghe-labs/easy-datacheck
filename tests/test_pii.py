@@ -107,6 +107,18 @@ class TestPii(CliCase):
         self.assertEqual(self.finding(payload, "email", "email")["count"], 1)
         self.assertNotIn("alice@example.com", run.stdout)
 
+    def test_qualified_pii_column_names_are_detected(self):
+        path = self.write("export.csv",
+                          "user_email,customer_phone_primary,billing_address,address_line_1,"
+                          "passport_no,email_verified,customer_id,company_name\n"
+                          "hidden,hidden,hidden,hidden,hidden,true,1,Acme\n")
+        payload, _ = self.run_pii(path)
+        self.assertTrue(payload["has_pii"])
+        self.assertEqual(payload["findings"], [])
+        self.assertEqual(payload["pii_columns"],
+                         ["address_line_1", "billing_address", "customer_phone_primary",
+                          "passport_no", "user_email"])
+
     def test_compact_country_code_phone_needs_plus_or_phone_column(self):
         path = self.write("phones.csv",
                           "phone,order_id\n+8613700138000,\n8613800138000,8613800138000\n")

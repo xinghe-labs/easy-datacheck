@@ -22,6 +22,20 @@ PII_COLUMN_NAMES = frozenset((
     "tax_id", "driver_license", "license_number", "ip_address",
 ))
 
+PII_COLUMN_PREFIXES = frozenset((
+    "user", "customer", "buyer", "seller", "contact", "billing", "shipping",
+    "primary", "secondary", "backup", "work", "home", "personal", "business",
+    "account", "owner", "recipient", "payer", "employee", "member", "client",
+    "vendor", "supplier", "mobile", "cell", "office", "alternate", "alt",
+    "other", "emergency", "registered",
+))
+
+PII_COLUMN_SUFFIXES = frozenset((
+    "primary", "secondary", "backup", "work", "home", "personal", "business",
+    "office", "mobile", "cell", "alt", "other", "line", "lines", "no", "num",
+    "number", "text", "value", "info", "date",
+))
+
 CARD_RE = re.compile(r"\b(?:\d[ -]?){12,18}\d\b")
 IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b")
 CN_ID_PATTERN = (r"[1-8]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])"
@@ -51,7 +65,15 @@ def _normalize_column(name):
 
 
 def is_pii_column(name):
-    return _normalize_column(name) in PII_COLUMN_NAMES
+    text = _normalize_column(name)
+    if text in PII_COLUMN_NAMES:
+        return True
+    tokens = text.split("_")
+    while tokens and (tokens[0] in PII_COLUMN_PREFIXES or tokens[0].isdigit()):
+        tokens.pop(0)
+    while tokens and (tokens[-1] in PII_COLUMN_SUFFIXES or tokens[-1].isdigit()):
+        tokens.pop()
+    return "_".join(tokens) in PII_COLUMN_NAMES
 
 
 def _luhn_valid(digits):

@@ -420,6 +420,9 @@ def _xlsx_number(text):
     return number if math.isfinite(number) else text
 
 
+_XLSX_ERROR = object()
+
+
 def _xlsx_cell_value(cell, shared):
     kind = (_xlsx_attribute(cell, "t") or "n").lower()
     if kind == "inlinestr":
@@ -447,7 +450,7 @@ def _xlsx_cell_value(cell, shared):
             return False
         return None
     if kind == "e":
-        return None
+        return _XLSX_ERROR
     if kind == "d":
         return value
     if value is None:
@@ -455,7 +458,7 @@ def _xlsx_cell_value(cell, shared):
     return _xlsx_number(value)
 
 
-def _xlsx_row_values(row, shared):
+def _xlsx_row_values(row, shared, errors):
     values = []
     next_index = 0
     for cell in row:
@@ -469,7 +472,11 @@ def _xlsx_row_values(row, shared):
         next_index = index + 1
         while len(values) <= index:
             values.append(None)
-        values[index] = _xlsx_cell_value(cell, shared)
+        value = _xlsx_cell_value(cell, shared)
+        if value is _XLSX_ERROR:
+            errors[0] += 1
+            value = None
+        values[index] = value
     return values
 
 
@@ -485,13 +492,13 @@ def _xlsx_has_content(values):
     return False
 
 
-def _xlsx_rows(archive, path, shared):
+def _xlsx_rows(archive, path, shared, errors):
     reader = _XlsxReader(archive.open(_xlsx_info(archive, path)), path)
     try:
         for event, element in ET.iterparse(reader, events=("end",)):
             if _xlsx_local(element.tag) != "row":
                 continue
-            values = _xlsx_row_values(element, shared)
+            values = _xlsx_row_values(element, shared, errors)
             element.clear()
             yield values
     except DataError:
@@ -529,6 +536,7 @@ class DataSource:
         self.malformed_rows = 0
         self.warnings = []
         self.cells_truncated = 0
+        self.error_cells = 0
 
     def open_binary(self):
         if self._stdin_bytes is not None:
@@ -552,6 +560,7 @@ class DataSource:
         if self.format == "xlsx":
             result["sheet"] = self.sheet
             result["sheets"] = self.sheets
+            result["error_cells"] = self.error_cells
         return result
 
     def warn(self, message):
@@ -597,7 +606,12 @@ class DataSource:
                     paths = dict(worksheets)
                     shared = _xlsx_shared_strings(archive)
                     header = None
-                    for values in _xlsx_rows(archive, paths[self.sheet], shared):
+                    errors = [0]
+                    for values in _xlsx_rows(archive, paths[self.sheet], shared, errors):
+                        if errors[0] > self.error_cells:
+                            self.error_cells = errors[0]
+                            self.warn("Spreadsheet error cells (e.g. #DIV/0!, #N/A) are treated as"
+                                      " null; error_cells counts them.")
                         if not _xlsx_has_content(values):
                             continue
                         if header is None:
