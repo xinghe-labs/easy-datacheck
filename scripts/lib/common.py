@@ -186,10 +186,36 @@ def sanitize(value, cell_chars, secrets=True):
     return value
 
 
+def _fallback(identity, max_chars):
+    """Smallest envelope that still tells the caller what ran and why it failed."""
+    result = {"ok": bool(identity.get("ok"))}
+    if identity.get("skill") is not None:
+        result["skill"] = identity["skill"]
+    if identity.get("command") is not None:
+        result["command"] = identity["command"]
+    result["output_truncated"] = True
+    result["message"] = "Output exceeded --max-chars; increase the budget."
+    error = identity.get("error")
+    if isinstance(error, dict):
+        result["error"] = {"code": error.get("code") or "error"}
+        text = str(error.get("message") or "").strip()
+        if text:
+            result["error"]["message"] = text
+    encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n"
+    while len(encoded) > max_chars and result.get("error", {}).get("message"):
+        text = result["error"]["message"]
+        result["error"]["message"] = text[: len(text) // 2]
+        if not result["error"]["message"]:
+            result["error"].pop("message", None)
+        encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n"
+    return encoded
+
+
 def render(payload, max_chars, cell_chars=DEFAULT_CELL, secrets=True):
     """Return valid JSON including its newline within the character budget."""
     result = sanitize(payload, cell_chars, secrets)
     result["output_truncated"] = bool(payload.get("output_truncated")) or result != payload
+    identity = {key: result[key] for key in ("ok", "skill", "command", "error") if key in result}
 
     def encode():
         if isinstance(result.get("rows"), list):
@@ -206,6 +232,10 @@ def render(payload, max_chars, cell_chars=DEFAULT_CELL, secrets=True):
         def visit(obj):
             if isinstance(obj, dict):
                 for key, item in obj.items():
+                    if obj is result and key == "error":
+                        # The error envelope is the answer, not payload bulk:
+                        # halving it would drop the message the caller needs.
+                        continue
                     if isinstance(item, (dict, list)) and item:
                         candidates.append((len(json.dumps(item, ensure_ascii=False)), obj, key))
                     if isinstance(item, (dict, list)):
@@ -222,10 +252,6 @@ def render(payload, max_chars, cell_chars=DEFAULT_CELL, secrets=True):
             keep = len(container) // 2
             parent[key] = container[:keep] if isinstance(container, list) else dict(list(container.items())[:keep])
         else:
-            result = {"ok": bool(payload.get("ok")), "command": payload.get("command"),
-                      "output_truncated": True, "message": "Output exceeded --max-chars; increase the budget."}
-            if not payload.get("ok"):
-                result["error"] = {"code": payload.get("error", {}).get("code", "error")}
-            return json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n"
+            return _fallback(identity, max_chars)
         encoded = encode()
     return encoded

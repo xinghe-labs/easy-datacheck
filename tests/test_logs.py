@@ -78,6 +78,26 @@ class TestLogs(CliCase):
         self.assertEqual(canonical(first), canonical(second))
         self.assertEqual(canonical("peer [::1]"), canonical("peer [2001:db8::abcd]"))
 
+    def test_same_message_with_and_without_traceback_shares_a_group(self):
+        text = ("2026-01-01T00:00:01Z ERROR payment failed\n"
+                "2026-01-01T00:00:02Z ERROR payment failed\n"
+                "Traceback (most recent call last):\n"
+                '  File "pay.py", line 12, in charge\n'
+                "ValueError: bad amount\n")
+        result, _ = self.invoke("logs", self.write("mixed-stack.log", text), "--cell-chars", "4096")
+        groups = [group for group in result["groups"] if "payment failed" in group["signature"]]
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["count"], 2)
+        self.assertIn("ValueError", groups[0]["sample"])
+
+    def test_headerless_tracebacks_key_on_their_exception(self):
+        text = ('Traceback (most recent call last):\n  File "a.py", line 1, in go\nValueError: bad\n'
+                'Traceback (most recent call last):\n  File "b.py", line 2, in go\nRuntimeError: worse\n')
+        result, _ = self.invoke("logs", self.write("two-stacks.log", text), "--cell-chars", "4096")
+        self.assertEqual(result["event_count"], 2)
+        signatures = sorted(group["signature"] for group in result["groups"])
+        self.assertEqual(signatures, ["RuntimeError: worse", "ValueError: bad"])
+
     def test_secret_redaction_default_explicit_and_opt_out(self):
         secrets = ("super-secret", "raw-token", "my-api-key", "url-password", "querysecret", "jsonsecret")
         text = ('2026-01-01T00:00:00Z ERROR auth Bearer raw-token password=super-secret api_key=my-api-key '

@@ -92,6 +92,31 @@ class TestLimits(CliCase):
         result = json.loads(render(payload, 1000, 16))
         self.assertEqual(sorted(result["rows"][0].values()), [1, 2])
 
+    def test_budget_fallback_keeps_skill_and_error(self):
+        payload = {"ok": False, "skill": "easy-datacheck", "command": "check",
+                   "error": {"code": "invalid_rule", "message": "Rule column 'nope' is absent. " * 20},
+                   "results": [{"text": "x" * 400} for _ in range(40)]}
+        text = render(payload, 256, 200)
+        self.assertLessEqual(len(text), 256)
+        result = json.loads(text)
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(result["skill"], "easy-datacheck")
+        self.assertEqual(result["command"], "check")
+        self.assertTrue(result["output_truncated"])
+        self.assertEqual(result["error"]["code"], "invalid_rule")
+        self.assertIn("nope", result["error"]["message"])
+        self.assertIn("--max-chars", result["message"])
+
+    def test_budget_fallback_keeps_skill_for_success(self):
+        payload = {"ok": True, "skill": "easy-datacheck", "command": "profile",
+                   "columns": [{"name": "column_" + str(i), "type": "string"} for i in range(200)]}
+        text = render(payload, 256, 200)
+        self.assertLessEqual(len(text), 256)
+        result = json.loads(text)
+        self.assertEqual(result["skill"], "easy-datacheck")
+        self.assertTrue(result["output_truncated"])
+        self.assertNotIn("error", result)
+
     def test_python39_syntax_and_no_external_imports(self):
         allowed = {"argparse", "codecs", "collections", "contextlib", "csv", "datetime", "fnmatch", "gzip", "hashlib", "io", "json",
                    "importlib", "ipaddress", "lib", "math", "pathlib", "platform", "random", "re", "sqlite3", "sys", "tempfile", "threading", "time", "xml", "zipfile", "__future__"}

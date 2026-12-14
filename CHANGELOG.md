@@ -30,6 +30,8 @@
 
 ### Fixed
 - `check` rules that name a column absent from the input are rejected with `invalid_rule` (exit `2`, `ok:false`) instead of being reported as failed rows (exit `1`). The message lists the available columns (truncated after 20) so a mistyped name can be corrected from the error alone; `required_columns` keeps its own missing-column verdict and still exits `1`. Column existence is checked once the input's columns are known — after the header for CSV/TSV/XLSX/SQLite/Parquet, after the scan for JSONL/JSON — and covers both `--rules` files and repeatable `--rule` specs. Docs (`SKILL.md`, READMEs, `references/COMMANDS.md`, `references/PROFILE_QUERY.md`) and `tests/test_check.py` updated.
+- `logs` grouped the same message into separate clusters depending on whether a traceback followed it, because the signature mixed the first and last event lines. The signature is now the normalized first line (a header-less stack keys on its terminal exception line), and a merged group upgrades its `sample` to the first stacked occurrence.
+- The `--max-chars` fallback envelope dropped `skill` and, for errors, the `error.message`; halving also truncated the `error` object itself. The fallback now keeps `ok`/`skill`/`command` plus `error.code`/`error.message` (trimmed to the budget) and leaves `error` out of the shrink candidates. `tests/test_limits.py` covers both shapes.
 
 ## v0.1.0 (2026-12-09)
 
