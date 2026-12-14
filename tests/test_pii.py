@@ -107,6 +107,34 @@ class TestPii(CliCase):
         self.assertEqual(self.finding(payload, "email", "email")["count"], 1)
         self.assertNotIn("alice@example.com", run.stdout)
 
+    def test_compact_country_code_phone_needs_plus_or_phone_column(self):
+        path = self.write("phones.csv",
+                          "phone,order_id\n+8613700138000,\n8613800138000,8613800138000\n")
+        payload, run = self.run_pii(path)
+        self.assertEqual(payload["pii_type_counts"], {"phone": 2})
+        item = self.finding(payload, "phone", "phone")
+        self.assertEqual(item["count"], 2)
+        self.assertEqual([example["masked"] for example in item["examples"]],
+                         ["861******8000", "861******8000"])
+        self.assertEqual([item["column"] for item in payload["findings"]], ["phone"])
+        self.assertNotIn("8613700138000", run.stdout)
+        self.assertNotIn("8613800138000", run.stdout)
+
+        rows = [{"phone": 8613700138000}, {"contact": "8613700138000"},
+                {"phone": 8613700138000.0}]
+        jsonl = self.write("phones.jsonl", "".join(json.dumps(row) + "\n" for row in rows))
+        payload, _ = self.run_pii(jsonl)
+        self.assertEqual(payload["pii_type_counts"], {"phone": 2})
+        self.assertEqual(self.finding(payload, "phone", "phone")["count"], 2)
+
+    def test_compact_e164_phone_is_detected_in_plain_logs(self):
+        path = self.write("e164.log", "2026-01-01 ERROR user +8613700138000 failed\n")
+        payload, run = self.run_pii(path)
+        self.assertEqual(payload["pii_type_counts"], {"phone": 1})
+        self.assertEqual(self.finding(payload, "phone")["examples"],
+                         [{"line": 1, "masked": "861******8000"}])
+        self.assertNotIn("+8613700138000", run.stdout)
+
     def test_column_heuristic_alone_marks_pii(self):
         path = self.write("directory.csv", "full_name,phone\nAlice,not-a-number\n")
         payload, _ = self.run_pii(path)

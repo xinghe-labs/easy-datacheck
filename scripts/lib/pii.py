@@ -34,6 +34,10 @@ PHONE_INTL_RE = re.compile(
     r"(?<!\d)(?:\+\d{1,3}[-.\s]?)?(?:\(\d{2,4}\)[-.\s]?|\d{3}[-.\s])\d{3,4}[-.\s]\d{4}(?!\d)")
 IPV4_RE = re.compile(
     r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b")
+PHONE_E164_RE = re.compile(r"(?<![\d+])\+\d{8,15}(?!\d)")
+PHONE_SEPARATORS_RE = re.compile(r"[\s().\-]")
+CN_MOBILE_RE = re.compile(r"1[3-9]\d{9}")
+WHOLE_FLOAT_RE = re.compile(r"\d+\.0+")
 
 CN_ID_WEIGHTS = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
 CN_ID_CHECK = "10X98765432"
@@ -147,12 +151,32 @@ def _detect(text):
         raw = match.group()
         if _luhn_valid(raw) and not _cn_id_valid(raw):
             take(match.start(), match.end(), "credit_card", raw)
-    for pattern in (PHONE_CN_RE, PHONE_INTL_RE):
+    for pattern in (PHONE_CN_RE, PHONE_E164_RE, PHONE_INTL_RE):
         for match in pattern.finditer(text):
             take(match.start(), match.end(), "phone", match.group())
     for match in IPV4_RE.finditer(text):
         take(match.start(), match.end(), "ipv4", match.group())
     return matches
+
+
+def _plausible_phone(value):
+    """True when a phone-named column holds something that looks like a phone number.
+
+    The regex detectors need separators or a leading ``+``; exported spreadsheets
+    often store ``8613700138000`` as a plain integer, so a phone-named column is
+    trusted for the compact country-code form while other columns are not.
+    """
+    text = "" if value is None else str(value).strip()
+    if WHOLE_FLOAT_RE.fullmatch(text):
+        text = text.split(".")[0]
+    text = PHONE_SEPARATORS_RE.sub("", text)
+    plus = text.startswith("+")
+    digits = text.lstrip("+")
+    if not digits.isdigit() or not 7 <= len(digits) <= 15:
+        return False
+    if plus or CN_MOBILE_RE.fullmatch(digits):
+        return True
+    return len(digits) == 13 and digits.startswith("86") and CN_MOBILE_RE.fullmatch(digits[2:]) is not None
 
 
 def _record(findings, type_counts, column, pii_type, index, raw, max_examples, suppressed):
@@ -205,8 +229,12 @@ def scan_pii(source, args):
                     text = value if isinstance(value, str) else str(value)
                     if not text or ("@" not in text and not any(char.isdigit() for char in text)):
                         continue
-                    for pii_type, raw in _detect(text):
+                    detected = _detect(text)
+                    for pii_type, raw in detected:
                         _record(findings, type_counts, name, pii_type, scanned, raw, max_examples, suppressed)
+                    if (not any(pii_type == "phone" for pii_type, _ in detected)
+                            and is_pii_column(name) and _plausible_phone(value)):
+                        _record(findings, type_counts, name, "phone", scanned, value, max_examples, suppressed)
         columns.update(source.columns)
     pii_columns = sorted(name for name in columns if is_pii_column(name))
     ordered = sorted(findings.values(), key=lambda item: (item["column"] or "", item["pii_type"]))
