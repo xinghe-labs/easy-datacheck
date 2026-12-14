@@ -15,7 +15,8 @@ DIFF_BYTES = 64 * 1024 * 1024
 DRIFT_SAMPLE = 4096
 DRIFT_CATEGORIES = 256
 DRIFT_EPSILON = 1e-6
-DRIFT_SEVERITY_RANK = {"none": 0, "moderate": 1, "major": 2}
+MIN_DRIFT_ROWS = 100
+DRIFT_SEVERITY_RANK = {"insufficient_sample": 0, "none": 0, "moderate": 1, "major": 2}
 
 
 def _value_digest(value, trim=False, ignore_case=False):
@@ -220,8 +221,12 @@ def _numeric_drift(name, left_stats, right_stats):
     if len(edges) < 2:
         return None
     psi = _psi(_bin_probabilities(edges, left_values), _bin_probabilities(edges, right_values))
-    return {"column": name, "kind": "numeric", "psi": psi, "severity": _drift_severity(psi),
-            "left_sample_size": len(left_values), "right_sample_size": len(right_values)}
+    left_size, right_size = len(left_values), len(right_values)
+    adequate = min(left_size, right_size) >= MIN_DRIFT_ROWS
+    return {"column": name, "kind": "numeric", "psi": psi,
+            "severity": _drift_severity(psi) if adequate else "insufficient_sample",
+            "left_sample_size": left_size, "right_sample_size": right_size,
+            "sample_adequate": adequate, "min_sample_rows": MIN_DRIFT_ROWS}
 
 
 def _categorical_drift(name, left_stats, right_stats, limit):
@@ -235,8 +240,11 @@ def _categorical_drift(name, left_stats, right_stats, limit):
     left_probabilities = [left_categories.get(key, (0, None))[0] / left_total for key in keys]
     right_probabilities = [right_categories.get(key, (0, None))[0] / right_total for key in keys]
     psi = _psi(left_probabilities, right_probabilities)
-    entry = {"column": name, "kind": "categorical", "psi": psi, "severity": _drift_severity(psi),
-             "left_sample_size": left_total, "right_sample_size": right_total}
+    adequate = min(left_total, right_total) >= MIN_DRIFT_ROWS
+    entry = {"column": name, "kind": "categorical", "psi": psi,
+             "severity": _drift_severity(psi) if adequate else "insufficient_sample",
+             "left_sample_size": left_total, "right_sample_size": right_total,
+             "sample_adequate": adequate, "min_sample_rows": MIN_DRIFT_ROWS}
     if is_secret_name(name):
         entry["categories_redacted"] = True
     else:
@@ -273,9 +281,15 @@ def _distribution_drift(left_stats, right_stats, common, ignored, limit):
     entries = [entry for entry in entries if entry["psi"] > 0]
     entries.sort(key=lambda entry: -entry["psi"])
     severity = "none"
+    inadequate = False
     for entry in entries:
+        if entry["severity"] == "insufficient_sample":
+            inadequate = True
+            continue
         if DRIFT_SEVERITY_RANK[entry["severity"]] > DRIFT_SEVERITY_RANK[severity]:
             severity = entry["severity"]
+    if severity == "none" and inadequate:
+        severity = "insufficient_sample"
     return entries, severity
 
 
@@ -340,7 +354,9 @@ def diff_sources(left, right, args):
         entries, severity = _distribution_drift(left_stats, right_stats, common, set(ignored), args.limit)
         result.update({
             "drift_severity": severity,
-            "drift_detected": severity != "none",
+            "drift_detected": severity in ("moderate", "major"),
+            "drift_sample_insufficient": severity == "insufficient_sample"
+                                        or any(not entry["sample_adequate"] for entry in entries),
             "distribution_drift": entries,
         })
 

@@ -181,11 +181,12 @@ class TestDiff(CliCase):
 
     def test_drift_numeric_and_categorical_psi(self):
         left = self.write('l_drift.csv', 'id,amount,region\n' + ''.join(
-            '%d,%d,A\n' % (i, i) for i in range(1, 11)))
+            '%d,%d,A\n' % (i, i) for i in range(1, 201)))
         right = self.write('r_drift.csv', 'id,amount,region\n' + ''.join(
-            '%d,%d,B\n' % (i, i * 10 + 100) for i in range(1, 11)))
+            '%d,%d,B\n' % (i, i * 10 + 100) for i in range(1, 201)))
         result, _ = self.invoke('diff', left, right, '--drift')
         self.assertTrue(result['drift_detected'])
+        self.assertFalse(result['drift_sample_insufficient'])
         self.assertEqual(result['drift_severity'], 'major')
         entries = {entry['column']: entry for entry in result['distribution_drift']}
         self.assertEqual(entries['amount']['kind'], 'numeric')
@@ -209,18 +210,35 @@ class TestDiff(CliCase):
         self.assertNotIn('removed_categories', secret)
 
     def test_fail_on_drift_exit_codes(self):
-        left = self.write('l_fail.csv', 'id,region\n' + ''.join('%d,A\n' % i for i in range(1, 11)))
-        right = self.write('r_fail.csv', 'id,region\n' + ''.join('%d,B\n' % i for i in range(1, 11)))
+        left = self.write('l_fail.csv', 'id,region\n' + ''.join('%d,A\n' % i for i in range(1, 201)))
+        right = self.write('r_fail.csv', 'id,region\n' + ''.join('%d,B\n' % i for i in range(1, 201)))
         payload, run = self.run_diff(left, right, '--fail-on-drift', 'any', expected=1)
         self.assertEqual(payload['drift_severity'], 'major')
         self.assertIn('"ok":true', run.stdout)
         self.assertEqual(run.stderr, '')
         payload, _ = self.run_diff(left, right, '--fail-on-drift', 'major', expected=1)
         self.assertEqual(payload['drift_severity'], 'major')
-        same = self.write('same_fail.csv', 'id,region\n' + ''.join('%d,A\n' % i for i in range(1, 11)))
+        same = self.write('same_fail.csv', 'id,region\n' + ''.join('%d,A\n' % i for i in range(1, 201)))
         payload, run = self.run_diff(left, same, '--fail-on-drift', 'any')
         self.assertEqual(payload['drift_severity'], 'none')
         self.assertFalse(payload['drift_detected'])
+        self.assertFalse(payload['drift_sample_insufficient'])
+        self.assertEqual(run.stderr, '')
+
+    def test_drift_insufficient_sample_is_not_reported_as_drift(self):
+        left = self.write('l_tiny.csv', 'id,region\n1,A\n2,A\n3,A\n')
+        right = self.write('r_tiny.csv', 'id,region\n1,B\n2,C\n3,D\n')
+        result, _ = self.invoke('diff', left, right, '--drift')
+        self.assertEqual(result['drift_severity'], 'insufficient_sample')
+        self.assertFalse(result['drift_detected'])
+        self.assertTrue(result['drift_sample_insufficient'])
+        entry = next(item for item in result['distribution_drift'] if item['column'] == 'region')
+        self.assertEqual(entry['severity'], 'insufficient_sample')
+        self.assertFalse(entry['sample_adequate'])
+        self.assertEqual(entry['min_sample_rows'], 100)
+        self.assertGreater(entry['psi'], 0)
+        payload, run = self.run_diff(left, right, '--fail-on-drift', 'any')
+        self.assertEqual(payload['drift_severity'], 'insufficient_sample')
         self.assertEqual(run.stderr, '')
 
     def test_keyed_diff_enforces_memory_budget(self):

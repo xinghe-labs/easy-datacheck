@@ -55,7 +55,7 @@ pipx install .
 | `check <path>` | 按 `--rules`（JSON 文件，最大 1 MiB）或可重复的 `--rule` 规则校验数据（`not_null`、`unique`、`max_null_rate`、`type`、`min`、`max`、`regex`、`allowed`、`required_columns`、`min_rows`、`max_rows`）；`--propose` 可从画像推断起始规则；通过退出 `0`，规则失败退出 `1`，错误退出 `2`（规则引用不存在的列属于 `invalid_rule`，并会列出可用列） |
 | `pii <path>` | 检测符合 Luhn 的卡号、IBAN（MOD-97）、CN 身份证（MOD 11-2）、邮箱、电话、SSN 与 IPv4（表格单元格或日志行）；示例脱敏、标记 PII 命名字段；`--max-examples 0-5`、`--strict-privacy`、`--fail-on-pii`（命中即退出 `1`） |
 | `query <path>` | 执行只读 SELECT/WITH/EXPLAIN，或用筛选（`=`、`!=`、`>`、`>=`、`<`、`<=`、`~`、`!~`）、分组和聚合（`count`、`sum/avg/min/max/count:col`、`count_distinct:col`）参数查询；`--select` 支持 `!排除` 与 `*`/`?` 通配；`--also` 将额外数据挂载为 `data_2`、`data_3` 以跨文件 JOIN（需配合 `--sql`）；`--delimiter` 覆盖 CSV/TSV 分隔符；可选 `--engine auto|sqlite|duckdb` |
-| `diff <left> <right>` | 对比两份本地数据集的行列增减、类型变化、空值率漂移与按 `--key` 的行级变更预览（每行最多 20 个变更列，超出时 `changed_columns_truncated`）；`--trim`、`--ignore-case`、`--float-tol` 放宽值比较；`--delimiter-left`/`--delimiter-right` 指定分隔符；`--ignore-columns`（名称或 `fnmatch` 通配）从行级比较与漂移中排除列；`--drift` 计算 PSI/类别漂移，`--fail-on-drift`（any/moderate/major）在达到或超过阈值时退出 `1` |
+| `diff <left> <right>` | 对比两份本地数据集的行列增减、类型变化、空值率漂移与按 `--key` 的行级变更预览（每行最多 20 个变更列，超出时 `changed_columns_truncated`）；`--trim`、`--ignore-case`、`--float-tol` 放宽值比较；`--delimiter-left`/`--delimiter-right` 指定分隔符；`--ignore-columns`（名称或 `fnmatch` 通配）从行级比较与漂移中排除列；`--drift` 计算 PSI/类别漂移（任一侧少于 100 个值时标记 `insufficient_sample`，不升级严重度），`--fail-on-drift`（any/moderate/major）在达到或超过阈值时退出 `1` |
 | `sample <path>` | 首部、尾部、随机蓄水池抽样，或按列等额分层抽样 |
 | `logs <path>` | 合并 Python、Node、Java、Go 多行堆栈并聚类，支持 Go slash/CLF 时间戳与单行 JSON 日志；`logs -` 读取受限 stdin，访问日志状态码映射为严重级别，`first_error`/Java `root_cause` 概括失败点，`--trace` 输出跨级别时间线，`--also` 可合并轮转分片；默认脱敏 |
 | `doctor` | 检查运行环境 |
