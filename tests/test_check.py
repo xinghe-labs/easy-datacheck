@@ -235,6 +235,29 @@ class TestCheck(CliCase):
         checked, _ = self.run_check(path, "--rules", rules_file, "--strict-privacy")
         self.assertTrue(checked["passed"])
 
+    def test_propose_rules_skip_inferences_the_sample_cannot_support(self):
+        path = self.write(
+            "propose-sampled.csv",
+            "id,label,amount\n1,alpha,10\n2,beta,20\n3,gamma,30\n",
+        )
+        payload, _ = self.run_check(path, "--propose")
+        self.assertFalse(payload["truncated"])
+        self.assertTrue(payload["inference"]["sample_complete"])
+        checks = [rule["check"] for rule in payload["rules"]]
+        self.assertIn("unique", checks)  # id is a key-shaped name
+        self.assertEqual([rule["column"] for rule in payload["rules"] if rule["check"] == "unique"], ["id"])
+        self.assertTrue(any("unique was not proposed" in warning and "label" in warning
+                            for warning in payload["warnings"]))
+        sampled, _ = self.run_check(path, "--propose", "--max-scan-rows", "2")
+        self.assertTrue(sampled["truncated"])
+        self.assertFalse(sampled["inference"]["sample_complete"])
+        self.assertFalse(sampled["inference"]["bounds_from_sample"])
+        checks = [rule["check"] for rule in sampled["rules"]]
+        for skipped in ("min", "max", "allowed"):
+            self.assertNotIn(skipped, checks)
+        self.assertTrue(any("min, max and allowed rules were omitted" in warning
+                            for warning in sampled["warnings"]))
+
     def test_propose_conflicts_with_rule_options(self):
         path = self.write("data.csv", "id\n1\n")
         payload, run = self.run_check(path, "--propose", "--rule", "not_null:id", expected=2)

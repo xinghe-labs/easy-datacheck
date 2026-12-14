@@ -26,6 +26,10 @@ ROW_CHECKS = frozenset(("not_null", "unique", "max_null_rate", "type", "min", "m
 FIXED_COLUMN_FORMATS = frozenset(("csv", "tsv", "xlsx", "sqlite", "parquet"))
 COLUMN_PREVIEW = 20
 MISSING_RULE_PREVIEW = 2
+# Proposed `unique` rules are limited to key-shaped column names: a column that
+# merely looks unique in a sample (a timestamp, an amount, a free-text field) is
+# usually not a key, and a wrong `unique` rule fails on the next real batch.
+IDENTIFIER_NAME_RE = re.compile(r"(?:^|[_-])(?:id|uuid|guid|key|sku|isbn|serial|imei|hash|token|code)$", re.IGNORECASE)
 # Error messages are clipped to common.DEFAULT_CELL (200) characters on output,
 # so the unknown-column report must fit that budget and clip itself first.
 MESSAGE_BUDGET = 190
@@ -505,11 +509,19 @@ def _finalize(state, rule, scanned, truncated, columns):
     state["passed"] = state["failed_rows"] == 0
 
 
+def _looks_like_identifier(name):
+    """True for key-shaped names (id, order_id, uuid, customer_key, ...)."""
+    return bool(IDENTIFIER_NAME_RE.search(str(name)))
+
+
 def propose_rules(source, args):
     strict_privacy = bool(getattr(args, "strict_privacy", False))
     profile = tabular_profile(source, getattr(args, "max_scan_rows", 100000), top_k=20,
                               strict_privacy=strict_privacy)
     rules = []
+    truncated = bool(profile["truncated"])
+    warnings = []
+    skipped_unique = []
     if profile["column_names"]:
         rules.append({"check": "required_columns", "columns": profile["column_names"]})
     scanned_rows = profile["scanned_rows"]
@@ -522,28 +534,47 @@ def propose_rules(source, args):
         elif scanned_rows > 0 and column["null_rate"] < 0.5:
             rules.append({"column": name, "check": "max_null_rate",
                           "value": round(min(1.0, column["null_rate"] + 0.05), 4)})
-        if column["is_unique"] is True:
+        if column["is_unique"] is True and _looks_like_identifier(name):
             rules.append({"column": name, "check": "unique"})
+        elif column["is_unique"] is True:
+            skipped_unique.append(name)
         if column["type"] in ("int", "float", "bool", "datetime", "string"):
             rules.append({"column": name, "check": "type", "value": column["type"]})
         numeric = column.get("numeric")
-        if (column["type"] in ("int", "float") and numeric is not None
+        if (not truncated and column["type"] in ("int", "float") and numeric is not None
                 and not numeric.get("redacted") and not numeric.get("strict_privacy")):
             rules.append({"column": name, "check": "min", "value": numeric["min"]})
             rules.append({"column": name, "check": "max", "value": numeric["max"]})
-        if (column.get("suggested_role") == "dimension"
+        if (not truncated
+                and column.get("suggested_role") == "dimension"
                 and not column["top_values_approximate"]
                 and not is_secret_name(name)
                 and not strict_privacy
                 and 1 <= column["distinct_count"] <= 20):
             rules.append({"column": name, "check": "allowed",
                           "values": [item["value"] for item in column["top_values"]]})
+    if truncated:
+        warnings.append(
+            "Only %s rows were scanned; min, max and allowed rules were omitted because unseen rows can "
+            "fall outside the sample. Re-run without --max-scan-rows to propose bound rules."
+            % profile["scanned_rows"])
+    if skipped_unique:
+        warnings.append(
+            "unique was not proposed for columns that only look unique in the sample: "
+            + ", ".join(skipped_unique) + ". Add it manually when the column really is a key.")
     return {
         **source.metadata(),
         "mode": "propose",
         "scanned_rows": scanned_rows,
-        "truncated": profile["truncated"],
+        "truncated": truncated,
         "strict_privacy": strict_privacy,
+        "inference": {
+            "sampled_rows": scanned_rows,
+            "sample_complete": not truncated,
+            "bounds_from_sample": not truncated,
+            "unique_requires_identifier_name": True,
+        },
+        "warnings": warnings,
         "rule_count": len(rules),
         "rules": rules,
     }
