@@ -2,7 +2,7 @@ from support import CliCase
 import math
 
 from lib.common import value_shape
-from lib.profile import ColumnStats, DISTINCT_CAP, NUMERIC_SAMPLE
+from lib.profile import ColumnStats, DISTINCT_CAP, FREQUENCY_CAP, NUMERIC_SAMPLE, dedup_key
 
 
 class TestProfile(CliCase):
@@ -222,6 +222,30 @@ class TestProfile(CliCase):
         self.assertEqual(result["numeric"]["quantile_sample_size"], NUMERIC_SAMPLE)
         self.assertEqual(result["top_values"][0]["value"], "999999")
         self.assertTrue(result["top_values_approximate"])
+
+    def test_dedup_key_keeps_short_and_long_values_apart(self):
+        long_prefix = "x" * 64
+        self.assertEqual(dedup_key("string", "abc"), ("string", "abc"))
+        self.assertEqual(dedup_key("string", long_prefix), ("string", long_prefix))
+        # Values past the short-key limit are digested, but still deduplicate.
+        self.assertEqual(dedup_key("string", long_prefix + "1"), dedup_key("string", long_prefix + "1"))
+        self.assertNotEqual(dedup_key("string", long_prefix + "1"), dedup_key("string", long_prefix + "2"))
+        self.assertNotEqual(dedup_key("string", "1"), dedup_key("int", 1))
+        self.assertEqual(dedup_key("float", -0.0), dedup_key("float", 0.0))
+        self.assertEqual(dedup_key("float", float("nan")), dedup_key("float", float("nan")))
+
+    def test_frequency_eviction_heap_stays_bounded(self):
+        column = ColumnStats("v")
+        for index in range(FREQUENCY_CAP * 20):
+            column.add("value-" + str(index))
+        self.assertEqual(len(column.frequencies), FREQUENCY_CAP)
+        self.assertLessEqual(len(column.heap), FREQUENCY_CAP * 4)
+        for _ in range(50):
+            column.add("hot")
+        result = column.result(FREQUENCY_CAP * 20 + 50, 1)
+        self.assertEqual(result["top_values"][0]["value"], "hot")
+        # Space-Saving seeds a replacement with the evicted count plus one.
+        self.assertGreaterEqual(result["top_values"][0]["count"], 50)
 
     def test_sqlite_schema_views_indexes_and_table_profile(self):
         path = self.database("含空格 #百分号%.sqlite")

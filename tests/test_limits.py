@@ -118,7 +118,7 @@ class TestLimits(CliCase):
         self.assertNotIn("error", result)
 
     def test_python39_syntax_and_no_external_imports(self):
-        allowed = {"argparse", "codecs", "collections", "contextlib", "csv", "datetime", "fnmatch", "gzip", "hashlib", "io", "json",
+        allowed = {"argparse", "codecs", "collections", "contextlib", "csv", "datetime", "fnmatch", "gzip", "hashlib", "heapq", "io", "json",
                    "importlib", "ipaddress", "lib", "math", "pathlib", "platform", "random", "re", "sqlite3", "sys", "tempfile", "threading", "time", "xml", "zipfile", "__future__"}
         for path in (ROOT / "scripts").rglob("*.py"):
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 9))

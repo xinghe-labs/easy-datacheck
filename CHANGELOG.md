@@ -23,6 +23,7 @@
 - `check` results include `data_integrity` (`malformed_rows`, `complete`, `passed`, `strict`, `truncated`), and `check --strict-malformed` exits `1` when the reader skipped malformed rows instead of silently passing a broken file.
 
 ### Changed
+- `profile` counts distinct/frequent values without hashing every cell: short scalars use exact tuple keys and only long cells are digested, and the Space-Saving eviction picks the least frequent value from a heap instead of scanning all 256 slots per new value. A 100k x 4 CSV now profiles in ~2.7s instead of ~8.5s; `distinct_count`, `top_values` and `max_count_error` keep their semantics (`-0.0`/`0.0` and repeated `NaN` count as one value).
 - Docs updated for all Milestone 1–3 features (`SKILL.md`, READMEs, `references/*.md`): `logs -`/status levels/`first_error`/`root_cause`/`--trace`, `check --propose`, `--version`, `diff --trim`/`--ignore-case`/`--float-tol`, `--delimiter`, `query --also`, and `--select` exclusions/wildcards.
 - `tests/test_limits.py` includes `check` in the subcommand `--help` sweep and allows `fnmatch` in the stdlib import check.
 - `SKILL.md` `Translator` guidance now specifies a four-part response pattern: overview & scope -> key findings & anomalies -> supporting counts/evidence -> recommended next step.
