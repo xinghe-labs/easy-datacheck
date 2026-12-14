@@ -20,6 +20,7 @@
 - `diff --ignore-columns` accepts comma-separated exact names or `fnmatch` glob patterns (for example `updated_at,*_ts`) and excludes matches from keyed row-change comparisons and `distribution_drift`, reporting `ignored_columns`.
 - `diff --drift` computes PSI (`epsilon = 1e-6`) on common columns: numeric columns use up to 10 quantile bin edges from a deterministic 4,096-value left reservoir, categorical columns compare probability distributions over the category union, and results add `drift_severity`, `drift_detected` and `distribution_drift` (sorted by `-psi`, with bounded `new_categories`/`removed_categories`; secret-named columns use hashed buckets and redact category names). `diff --fail-on-drift any|moderate|major` implies `--drift` and exits `1` at or above the threshold.
 - `profile` numeric results add `outliers` (`iqr_1_5_count`, `extreme_3_0_count`, `sample_size`) when the IQR is positive, and mixed columns whose non-null values are at least 90% numeric gain the `mostly_numeric` anomaly.
+- `check` results include `data_integrity` (`malformed_rows`, `complete`, `passed`, `strict`, `truncated`), and `check --strict-malformed` exits `1` when the reader skipped malformed rows instead of silently passing a broken file.
 
 ### Changed
 - Docs updated for all Milestone 1–3 features (`SKILL.md`, READMEs, `references/*.md`): `logs -`/status levels/`first_error`/`root_cause`/`--trace`, `check --propose`, `--version`, `diff --trim`/`--ignore-case`/`--float-tol`, `--delimiter`, `query --also`, and `--select` exclusions/wildcards.

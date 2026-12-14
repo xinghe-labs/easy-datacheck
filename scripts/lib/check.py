@@ -549,12 +549,30 @@ def propose_rules(source, args):
     }
 
 
+def _data_integrity(source, strict_malformed, truncated):
+    """Report whether the input itself was readable, not just rule-conformant.
+
+    Malformed records are skipped by every reader, so a broken file can still
+    satisfy every rule. `--strict-malformed` turns that into a failure; by
+    default the counts are reported but the exit code is unchanged.
+    """
+    malformed = int(getattr(source, "malformed_rows", 0) or 0)
+    return {
+        "malformed_rows": malformed,
+        "complete": malformed == 0,
+        "passed": malformed == 0 or not strict_malformed,
+        "strict": bool(strict_malformed),
+        "truncated": bool(truncated),
+    }
+
+
 def check_source(source, args):
     rules = load_rules(args)
     max_examples = getattr(args, "max_examples", 3)
     max_scan_rows = getattr(args, "max_scan_rows", 100000)
     cell_chars = getattr(args, "cell_chars", 200)
     strict_privacy = bool(getattr(args, "strict_privacy", False))
+    strict_malformed = bool(getattr(args, "strict_malformed", False))
     suppressed = strict_privacy or max_examples == 0
     states = [_new_state(rule, index, suppressed) for index, rule in enumerate(rules, 1)]
     scanned = 0
@@ -587,14 +605,16 @@ def check_source(source, args):
     for state, rule in zip(states, rules):
         _finalize(state, rule, scanned, truncated, columns)
     failed = sum(1 for state in states if not state["passed"])
+    integrity = _data_integrity(source, strict_malformed, truncated)
     return {
         **source.metadata(),
-        "passed": failed == 0,
+        "passed": failed == 0 and integrity["passed"],
         "total_rules": len(rules),
         "passed_rules": len(rules) - failed,
         "failed_rules": failed,
         "scanned_rows": scanned,
         "truncated": truncated,
         "strict_privacy": strict_privacy,
+        "data_integrity": integrity,
         "results": [_public(state) for state in states],
     }

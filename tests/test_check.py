@@ -579,6 +579,37 @@ class TestCheck(CliCase):
         value = payload["results"][0]["examples"][0]["value"]
         self.assertLessEqual(len(value), 16)
 
+    def test_data_integrity_reports_skipped_rows(self):
+        path = self.write("ragged.csv", "id,name\n1,alice\n2,bob,extra\n3,carol\n")
+        payload, _ = self.run_check(path, "--rule", "not_null:id")
+        self.assertTrue(payload["passed"])
+        self.assertEqual(payload["malformed_rows"], 1)
+        self.assertEqual(payload["data_integrity"]["malformed_rows"], 1)
+        self.assertFalse(payload["data_integrity"]["complete"])
+        self.assertTrue(payload["data_integrity"]["passed"])
+        self.assertFalse(payload["data_integrity"]["strict"])
+        self.assertFalse(payload["data_integrity"]["truncated"])
+        self.assertEqual(payload["total_rules"], 1)
+
+    def test_strict_malformed_fails_the_run(self):
+        path = self.write("ragged.csv", "id,name\n1,alice\n2,bob,extra\n3,carol\n")
+        payload, _ = self.run_check(path, "--rule", "not_null:id", "--strict-malformed", expected=1)
+        self.assertFalse(payload["passed"])
+        self.assertTrue(payload["data_integrity"]["strict"])
+        self.assertFalse(payload["data_integrity"]["passed"])
+        # The rule itself still passed; the failure belongs to data integrity.
+        self.assertEqual(payload["passed_rules"], 1)
+        self.assertEqual(payload["failed_rules"], 0)
+        self.assertEqual(payload["results"][0]["check"], "not_null")
+        self.assertTrue(payload["results"][0]["passed"])
+
+    def test_strict_malformed_jsonl(self):
+        path = self.write("broken.jsonl", '{"id": 1}\nnot-json\n{"id": 2}\n')
+        payload, _ = self.run_check(path, "--rule", "not_null:id")
+        self.assertEqual(payload["data_integrity"]["malformed_rows"], 1)
+        payload, _ = self.run_check(path, "--rule", "not_null:id", "--strict-malformed", expected=1)
+        self.assertFalse(payload["passed"])
+
 
 if __name__ == "__main__":
     import unittest

@@ -163,6 +163,8 @@ def parser_for_cli():
                        help="Failing examples per rule (default: 3; 0 suppresses values)")
     check.add_argument("--strict-privacy", action="store_true", default=False,
                        help="Suppress all failing example values")
+    check.add_argument("--strict-malformed", action="store_true", default=False,
+                       help="Exit 1 when malformed rows were skipped (default: report counts only)")
     add_format_flag(check)
     add_delimiter_flag(check)
     output_flags(check)
