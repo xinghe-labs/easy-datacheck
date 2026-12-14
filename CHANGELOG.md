@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.2.0 (Unreleased)
+## Unreleased
 
 ### Added
 - `--delimiter CHAR` for `profile`, `check`, `query` and `sample`, plus `--delimiter-left`/`--delimiter-right` for `diff`. Accepts one character or `tab`/`\t`; CSV/TSV readers and DuckDB `read_csv_auto` use the override; other values raise `invalid_arguments`.
