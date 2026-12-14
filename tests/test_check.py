@@ -459,6 +459,27 @@ class TestCheck(CliCase):
         self.assertEqual(payload["error"]["code"], "invalid_rule")
         self.assertIn("Available columns: id, email", payload["error"]["message"])
 
+    def test_unknown_column_is_unverified_when_scan_is_truncated(self):
+        path = self.write("truncated.jsonl", '{"id":1}\n{"id":2}\n{"id":3}\n')
+        payload, _ = self.run_check(
+            path, "--rule", "not_null:nope", "--max-scan-rows", "1", expected=1)
+        self.assertTrue(payload["truncated"])
+        self.assertEqual(payload["unverified_columns"], ["nope"])
+        self.assertEqual(len(payload["warnings"]), 1)
+        self.assertIn("not observed before the scan stopped at 1 rows: nope", payload["warnings"][0])
+        self.assertIn("raise --max-scan-rows to verify", payload["warnings"][0])
+        self.assertFalse(payload["passed"])
+        self.assertEqual(payload["results"][0]["column"], "nope")
+        self.assertNotIn("error", payload)
+        payload, _ = self.run_check(path, "--rule", "not_null:nope", expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        self.assertIn("Available columns: id", payload["error"]["message"])
+        payload, _ = self.run_check(
+            path, "--rule", "not_null:id", "--max-scan-rows", "1", expected=0)
+        self.assertEqual(payload["unverified_columns"], [])
+        self.assertEqual(payload["warnings"], [])
+        self.assertTrue(payload["passed"])
+
     def test_unknown_column_does_not_change_aggregate_rules(self):
         path = self.write("agg.csv", "id\n1\n2\n")
         payload, _ = self.run_check(

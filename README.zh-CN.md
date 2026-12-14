@@ -64,7 +64,7 @@ pipx install .
 
 ## 结果边界与安全
 
-输出始终为 UTF-8 JSON，`--json` 显式声明此约定。成功退出码为 0；失败返回 `ok:false` 和错误代码，退出码为 2，诊断写入 stderr。`check` 例外：至少一条规则失败时退出码为 `1`，stdout 仍为 `ok:true`、`passed:false` 并按规则返回证据，stderr 保持为空。规则引用了输入中不存在的列属于 `invalid_rule`（退出 2、`ok:false`），不算规则失败；错误信息会列出可用列（超过 20 个时截断标注）。`pii --fail-on-pii` 与 `diff --fail-on-drift` 同理：命中 PII 或漂移时退出 `1`，stdout 仍为 `ok:true`，stderr 为空。所有数据源保持只读。SQLite 文件使用 `mode=ro` 连接，并开启 `query_only`；额外的语句授权检查拒绝写入、附加数据库和 PRAGMA。
+输出始终为 UTF-8 JSON，`--json` 显式声明此约定。成功退出码为 0；失败返回 `ok:false` 和错误代码，退出码为 2，诊断写入 stderr。`check` 例外：至少一条规则失败时退出码为 `1`，stdout 仍为 `ok:true`、`passed:false` 并按规则返回证据，stderr 保持为空。规则引用了输入中不存在的列属于 `invalid_rule`（退出 2、`ok:false`），不算规则失败；错误信息会列出可用列（超过 20 个时截断标注）。若 `--max-scan-rows` 在 JSONL/JSON 的某个键出现之前就截断了扫描，该规则不判 `invalid_rule`，而是通过 `unverified_columns` 与 `warnings` 说明，并按数据失败退出 `1`。`pii --fail-on-pii` 与 `diff --fail-on-drift` 同理：命中 PII 或漂移时退出 `1`，stdout 仍为 `ok:true`，stderr 为空。所有数据源保持只读。SQLite 文件使用 `mode=ro` 连接，并开启 `query_only`；额外的语句授权检查拒绝写入、附加数据库和 PRAGMA。
 
 默认输出上限为 20,000 字符、单个字符串 200 字符、查询结果 50 行。`--max-chars` 限制包含换行在内的完整响应，裁剪后仍为合法 JSON。请检查 `truncated`、`output_truncated`、`row_count_is_exact` 等标志，不能把已扫描行数当成完整文件总数。
 

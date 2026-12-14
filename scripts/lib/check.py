@@ -627,12 +627,24 @@ def check_source(source, args):
                 _evaluate_row(state, rule, pending, scanned, max_examples, cell_chars)
             pending = next(iterator, _NO_ROW)
     columns = _ordered_columns(source.columns, observed)
-    if unknown and not truncated:
+    unverified = []
+    if unknown:
         # JSONL/JSON keys can appear after the first row; only a column that was
         # never observed in the scanned window is a rule error.
-        unknown = _unknown_rule_columns(rules, columns)
-        if unknown:
-            raise _unknown_column_error(unknown, columns)
+        remaining = _unknown_rule_columns(rules, columns)
+        if remaining and truncated:
+            # The scan stopped before the keys could be verified, so the rule may
+            # still be valid; report it instead of rejecting the run as invalid_rule.
+            unverified = remaining
+        elif remaining:
+            raise _unknown_column_error(remaining, columns)
+    warnings = []
+    if unverified:
+        names = ", ".join(sorted({column for _, _, column in unverified}))
+        warnings.append(
+            "Rule column(s) not observed before the scan stopped at %s rows: %s. "
+            "A missing column is rejected as invalid_rule only after a complete scan; "
+            "raise --max-scan-rows to verify." % (scanned, clipped(names, 160)))
     for state, rule in zip(states, rules):
         _finalize(state, rule, scanned, truncated, columns)
     failed = sum(1 for state in states if not state["passed"])
@@ -647,5 +659,7 @@ def check_source(source, args):
         "truncated": truncated,
         "strict_privacy": strict_privacy,
         "data_integrity": integrity,
+        "unverified_columns": [column for _, _, column in unverified],
+        "warnings": warnings,
         "results": [_public(state) for state in states],
     }
