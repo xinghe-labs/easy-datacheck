@@ -4,17 +4,30 @@ English | [简体中文](README.zh-CN.md)
 
 An offline Agent Skill for profiling local data, validating rows against rules, detecting PII, running read-only SQL, streaming samples, comparing datasets (including PSI drift), and grouping multiline error logs. Python >= 3.9; zero third-party runtime or test dependencies.
 
-Part of the [easy Agent Skills ecosystem](https://github.com/xinghe-labs/easy-skills-hub). Agent instructions: [SKILL.md](SKILL.md). Full command reference: [COMMANDS.md](references/COMMANDS.md).
+Agent instructions: [SKILL.md](SKILL.md). Full command reference: [COMMANDS.md](references/COMMANDS.md).
 
-## Run
+## Install the Skill
 
-Clone or copy this repository, or install the skill through the ecosystem:
+**Recommended: install directly from GitHub with one command. No manual downloads from Releases are needed.**
 
 ```bash
 npx skills add xinghe-labs/easy-datacheck
 ```
 
-To install from the source archive as an Agent Skill, put the extracted `easy_datacheck-<version>` folder in your agent's skills directory under the name `easy-datacheck`. Keep `SKILL.md`, `scripts/`, and `references/` together. The wheel installs the CLI, not the skill.
+Installation requires `npx` (included with Node.js/npm). Running the Skill requires Python 3.9+.
+
+### Release downloads (optional)
+
+Use the [Release assets](https://github.com/xinghe-labs/easy-datacheck/releases/tag/v0.2.0) only if you want to install v0.2.0 manually:
+
+| File | Purpose |
+| --- | --- |
+| `easy_datacheck-0.2.0.tar.gz` | Manual Skill installation: extract, rename the folder to `easy-datacheck`, and place it in your agent's skills directory. Keep `SKILL.md`, `scripts/`, and `references/` together. |
+| `easy_datacheck-0.2.0-py3-none-any.whl` | Installs the Python CLI only. For offline installation, use the wheel command below. |
+| `SHA256SUMS.txt` | Optional integrity checks for the wheel and packaged source. |
+| `Source code (zip)` / `Source code (tar.gz)` | GitHub-generated tag snapshots; neither is needed for the installation methods above. |
+
+## Run
 
 The bundled CLI runs directly; no pip install or build step is needed. From this repository in PowerShell, Bash, or another shell:
 
@@ -96,7 +109,7 @@ Secret redaction is enabled in normal outputs and errors. `logs --no-redact` del
 python -B -m unittest discover -s tests -v
 ```
 
-In an `easy` ecosystem checkout with the sibling verifier available:
+If the optional workspace verifier is available at the path below:
 
 ```powershell
 node ../scripts/verify-ecosystem.mjs --skill .

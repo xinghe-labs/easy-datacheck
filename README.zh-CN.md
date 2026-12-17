@@ -4,11 +4,11 @@
 
 离线分析本地数据的 Agent Skill：数据画像、规则校验、PII 检测、只读 SQL 查询、流式抽样、数据集对比（含 PSI 分布漂移）、多行错误堆栈聚类。要求 Python >= 3.9，运行和测试都只使用 Python 标准库，无第三方依赖。
 
-属于 [easy Agent Skills 生态](https://github.com/xinghe-labs/easy-skills-hub)。Agent 使用说明见 [SKILL.md](SKILL.md)，完整参数与结果语义见 [COMMANDS.md](references/COMMANDS.md)。
+Agent 使用说明见 [SKILL.md](SKILL.md)，完整参数与结果语义见 [COMMANDS.md](references/COMMANDS.md)。
 
 ## 直接使用
 
-克隆或复制此目录，也可通过生态命令安装：
+克隆或复制此目录，也可直接用命令安装：
 
 ```powershell
 npx skills add xinghe-labs/easy-datacheck
@@ -100,7 +100,7 @@ python -B scripts/easy-datacheck.py diff "上期.csv" "本期.csv" --key id --st
 python -B -m unittest discover -s tests -v
 ```
 
-如果当前仓库位于 easy 生态目录下，且相邻验证脚本存在：
+如果下面的可选工作区验证脚本存在：
 
 ```powershell
 node ../scripts/verify-ecosystem.mjs --skill .
