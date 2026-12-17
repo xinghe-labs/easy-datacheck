@@ -15,9 +15,9 @@ jobs:
             python: "3.11"
           - os: ubuntu-24.04
             python: "3.9"
-          - os: macos-latest
+          - os: macos-26-intel
             python: "3.9"
-          - os: macos-latest
+          - os: macos-26-intel
             python: "3.11"
           - os: windows-latest
             python: "3.9"
