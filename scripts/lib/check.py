@@ -8,18 +8,17 @@ import re
 from contextlib import closing
 from pathlib import Path
 
-from .common import DataError, clipped, is_secret_name, sanitize, typed
+from .common import DataError, clipped, is_missing_key, is_secret_name, sanitize, typed, value_digest
 from .profile import tabular_profile
 
 RULES_MAX_BYTES = 1024 * 1024
 UNIQUE_BYTES = 32 * 1024 * 1024
 UNIQUE_ENTRY_BYTES = 128
 TYPE_KINDS = ("int", "float", "number", "bool", "datetime", "string")
-CHECK_NAMES = frozenset((
-    "not_null", "unique", "max_null_rate", "type", "min", "max",
-    "regex", "allowed", "required_columns", "min_rows", "max_rows",
-))
-ROW_CHECKS = frozenset(("not_null", "unique", "max_null_rate", "type", "min", "max", "regex", "allowed"))
+UNIQUE_CHECKS = ("unique", "unique_raw")
+VALUELESS_CHECKS = ("not_null", *UNIQUE_CHECKS)
+ROW_CHECKS = frozenset((*VALUELESS_CHECKS, "max_null_rate", "type", "min", "max", "regex", "allowed"))
+CHECK_NAMES = ROW_CHECKS.union(("required_columns", "min_rows", "max_rows"))
 # Formats whose column set is fixed by a header or result description, so a rule
 # column missing from it can never appear in a later row. JSONL/JSON keys are
 # discovered row by row and are therefore validated after the scan instead.
@@ -92,7 +91,7 @@ def _parse_shorthand(spec):
     if len(parts) < 2 or not parts[1].strip():
         raise DataError("invalid_rule", name + " needs a column name.")
     rule = {"check": name, "column": parts[1]}
-    if name in ("not_null", "unique"):
+    if name in VALUELESS_CHECKS:
         return rule
     if len(parts) < 3:
         raise DataError("invalid_rule", name + " needs a value, e.g. " + name + ":column:value")
@@ -203,7 +202,7 @@ def _normalize_rule(raw, index):
     if not isinstance(column, str) or not column.strip():
         raise _invalid(index, name + " needs a non-empty column.")
     rule["column"] = column.strip()
-    if name in ("not_null", "unique"):
+    if name in VALUELESS_CHECKS:
         return rule
     if name == "max_null_rate":
         value = _pick(raw, "value", "max_null_rate", "threshold")
@@ -358,7 +357,7 @@ def _allowed_match(raw, rule):
 
 def _parameters(rule):
     name = rule["check"]
-    if name in ("not_null", "unique"):
+    if name in VALUELESS_CHECKS:
         return {}
     if name == "max_null_rate":
         return {"max_null_rate": rule["value"]}
@@ -399,11 +398,29 @@ def _record_failure(state, raw, row_index, max_examples, cell_chars):
         state["examples"].append(_example(state["column"], raw, row_index, cell_chars))
 
 
+def _check_unique(state, digest, raw, row_index, max_examples, cell_chars):
+    if digest in state["seen"]:
+        _record_failure(state, raw, row_index, max_examples, cell_chars)
+        return
+    state["seen"].add(digest)
+    state["retained"] += UNIQUE_ENTRY_BYTES
+    if state["retained"] > UNIQUE_BYTES:
+        raise DataError(
+            "resource_limit",
+            state["check"] + " check for column " + state["column"] + " exceeds the 32 MiB memory budget; "
+            "reduce --max-scan-rows or validate a narrower column.",
+        )
+
+
 def _evaluate_row(state, rule, row, row_index, max_examples, cell_chars):
     name = state["check"]
     if name not in ROW_CHECKS:
         return
     raw = row.get(state["column"])
+    if name == "unique_raw":
+        if not is_missing_key(raw):
+            _check_unique(state, value_digest(raw), raw, row_index, max_examples, cell_chars)
+        return
     kind, value = typed(raw)
     if name == "not_null":
         if kind == "null":
@@ -418,18 +435,7 @@ def _evaluate_row(state, rule, row, row_index, max_examples, cell_chars):
     if kind == "null":
         return
     if name == "unique":
-        digest = _digest(kind, value)
-        if digest in state["seen"]:
-            _record_failure(state, raw, row_index, max_examples, cell_chars)
-            return
-        state["seen"].add(digest)
-        state["retained"] += UNIQUE_ENTRY_BYTES
-        if state["retained"] > UNIQUE_BYTES:
-            raise DataError(
-                "resource_limit",
-                "unique check for column " + state["column"] + " exceeds the 32 MiB memory budget; "
-                "reduce --max-scan-rows or validate a narrower column.",
-            )
+        _check_unique(state, _digest(kind, value), raw, row_index, max_examples, cell_chars)
         return
     if name == "type":
         if not _type_matches(kind, rule["value"]):
@@ -461,7 +467,7 @@ def _new_state(rule, index, suppressed):
         "examples": [],
         "examples_suppressed": suppressed,
     }
-    if rule["check"] == "unique":
+    if rule["check"] in UNIQUE_CHECKS:
         state["seen"] = set()
         state["retained"] = 0
     elif rule["check"] == "max_null_rate":
@@ -520,7 +526,7 @@ def propose_rules(source, args):
                               strict_privacy=strict_privacy)
     rules = []
     truncated = bool(profile["truncated"])
-    warnings = []
+    warnings = list(source.warnings)
     skipped_unique = []
     if profile["column_names"]:
         rules.append({"check": "required_columns", "columns": profile["column_names"]})
@@ -583,15 +589,17 @@ def propose_rules(source, args):
 def _data_integrity(source, strict_malformed, truncated):
     """Report whether the input itself was readable, not just rule-conformant.
 
-    Malformed records are skipped by every reader, so a broken file can still
-    satisfy every rule. `--strict-malformed` turns that into a failure; by
-    default the counts are reported but the exit code is unchanged.
+    A malformed record can be skipped and a spreadsheet error read as null.
+    `--strict-malformed` rejects either condition even if all rules pass.
     """
     malformed = int(getattr(source, "malformed_rows", 0) or 0)
+    error_cells = int(getattr(source, "error_cells", 0) or 0)
+    complete = not (malformed or error_cells)
     return {
         "malformed_rows": malformed,
-        "complete": malformed == 0,
-        "passed": malformed == 0 or not strict_malformed,
+        "error_cells": error_cells,
+        "complete": complete,
+        "passed": complete or not strict_malformed,
         "strict": bool(strict_malformed),
         "truncated": bool(truncated),
     }
@@ -638,7 +646,7 @@ def check_source(source, args):
             unverified = remaining
         elif remaining:
             raise _unknown_column_error(remaining, columns)
-    warnings = []
+    warnings = list(source.warnings)
     if unverified:
         names = ", ".join(sorted({column for _, _, column in unverified}))
         warnings.append(

@@ -14,6 +14,8 @@ Clone or copy this repository, or install the skill through the ecosystem:
 npx skills add xinghe-labs/easy-datacheck
 ```
 
+To install from the source archive as an Agent Skill, put the extracted `easy_datacheck-<version>` folder in your agent's skills directory under the name `easy-datacheck`. Keep `SKILL.md`, `scripts/`, and `references/` together. The wheel installs the CLI, not the skill.
+
 The bundled CLI runs directly; no pip install or build step is needed. From this repository in PowerShell, Bash, or another shell:
 
 ```powershell
@@ -60,6 +62,20 @@ pipx install .
 
 Inputs: CSV, TSV, JSONL/NDJSON, JSON arrays/objects, SQLite/DB, LOG/TXT, XLSX, and Parquet, including `.gz` variants (`.parquet` requires the optional `duckdb` package). `--delimiter` overrides CSV/TSV separators with one character, `tab` or `\t` (`diff` uses `--delimiter-left`/`--delimiter-right`). XLSX is read with a stdlib-only ZIP/XML reader and a 64 MiB decompressed XML entry cap; use `--sheet` (or `--sheet-left`/`--sheet-right` for `diff`) to choose a worksheet; spreadsheet error cells (`#DIV/0!`, `#N/A`) are read as null and counted in `error_cells`. Text encoding detection probes the first 64 KiB for UTF-8 BOM, UTF-16 BOM or GB18030 (including GBK). Later decoding failures are reported explicitly. Nested JSON values are rendered as JSON text; scalar array/JSONL elements use a `value` column.
 
+## CI gates
+
+Use `--require-complete` so `check`, `pii`, and `diff` cannot pass on a partial scan. It also rejects malformed input, clipped input cells, spreadsheet errors, ambiguous keys in keyed diffs, and insufficient or approximate drift when drift is requested. Read `coverage_complete` and `coverage_issues` to distinguish incomplete coverage from a failed rule or a finding.
+
+```powershell
+python -B scripts/easy-datacheck.py check orders.xlsx --rule "not_null:id" --rule "unique_raw:id" --require-complete --json
+python -B scripts/easy-datacheck.py pii customers.csv --fail-on-pii --require-complete --json
+python -B scripts/easy-datacheck.py diff previous.csv current.csv --key id --strict-privacy --require-complete --json
+```
+
+Keyed diffs preserve the original key type and text (`001` and `1` are distinct), and exclude missing or duplicate keys from the row-level comparison. High-cardinality categorical drift uses shared hash buckets and reports when the result is approximate. PII scanning recognizes common Chinese headers such as `客户姓名` and `家庭住址`, but a clear scan is not a guarantee of anonymity. See [COMMANDS.md](references/COMMANDS.md#complete-results-for-automation) for the exit codes.
+
+Use `unique_raw` for the same literal key semantics in `check`; `unique` still compares normalized values. For shared CI reports, `diff --strict-privacy` keeps the comparison counts and schema but suppresses key, row and category values. It cannot be combined with `--float-tol`.
+
 ## Bounded and read-only
 
 Every result is UTF-8 JSON; `--json` makes this contract explicit. Errors also produce JSON with `ok:false`, diagnostics on stderr, and exit status 2. Help exits 0. `check` additionally exits `1` when at least one rule fails: stdout keeps `ok:true` and `passed:false` with per-rule evidence, and stderr stays empty. A rule naming a column the input does not contain is `invalid_rule` (exit 2, `ok:false`) rather than a failed rule; the message lists the available columns (truncated after 20). When `--max-scan-rows` truncates the scan before a JSONL/JSON key appears, that rule is not rejected: `unverified_columns` and `warnings` report it and the rule fails as a data violation (exit 1). `pii --fail-on-pii` and `diff --fail-on-drift` follow the same convention: exit `1` on findings/drift, `ok:true` on stdout, empty stderr. Sources are never edited. Queries are protected by a SQL authorizer, `PRAGMA query_only = ON` and, for SQLite files, `mode=ro`.
@@ -84,4 +100,4 @@ In an `easy` ecosystem checkout with the sibling verifier available:
 node ../scripts/verify-ecosystem.mjs --skill .
 ```
 
-CI runs the offline suite on Windows, macOS and Ubuntu with Python 3.9 and 3.11. No network, API credentials, database service or third-party Python packages are used by the tests. The source distribution is a standalone skill directory; the optional pip/pipx entrypoint is only a convenience wrapper. License: [MIT](LICENSE).
+CI runs the standard-library suite on Windows, macOS and Ubuntu with Python 3.9 and 3.11. The suite needs no network, credentials or database service; build smoke tests and the optional DuckDB job are separate. The source archive contains the standalone skill, and the wheel supplies the same CLI. See [release verification](references/RELEASE.md). License: [MIT](LICENSE).

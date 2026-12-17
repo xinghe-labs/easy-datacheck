@@ -1,0 +1,4 @@
+include SKILL.md README.zh-CN.md CHANGELOG.md
+include scripts/easy-datacheck.py
+recursive-include references *.md
+recursive-include tests *.py

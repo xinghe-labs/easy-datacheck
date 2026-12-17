@@ -603,6 +603,33 @@ class TestCheck(CliCase):
         payload, _ = self.run_check(book, "--sheet", "Missing", "--rule", "not_null:name", expected=2)
         self.assertEqual(payload["error"]["code"], "unknown_sheet")
 
+    def test_release_raw_unique_preserves_literal_ids_without_changing_typed_unique(self):
+        csv_path = self.write('key-identities.csv', 'id\n001\n1\n')
+        typed, _ = self.run_check(csv_path, '--rule', 'unique:id', expected=1)
+        self.assertEqual(typed['results'][0]['failed_rows'], 1)
+        raw, _ = self.run_check(csv_path, '--rule', 'unique_raw:id', '--require-complete')
+        self.assertTrue(raw['passed'])
+        compared, _ = self.invoke('diff', csv_path, csv_path, '--key', 'id', '--require-complete')
+        self.assertTrue(compared['key_comparison_complete'])
+
+        json_path = self.write('key-identities.jsonl', '{"id":"1"}\n{"id":1}\n{"id":true}\n{"id":" 1 "}\n')
+        rules = self.write('raw-rules.json', '[{"check":"unique_raw","column":"id"}]')
+        raw, _ = self.run_check(json_path, '--rules', rules)
+        self.assertTrue(raw['passed'])
+        compared, _ = self.invoke('diff', json_path, json_path, '--key', 'id', '--require-complete')
+        self.assertTrue(compared['key_comparison_complete'])
+
+    def test_release_raw_unique_skips_missing_but_not_literal_null_text(self):
+        path = self.write('raw-duplicates.jsonl',
+                          '{"id":null}\n{"id":"  "}\n{}\n{"id":"null"}\n{"id":"null"}\n{"id":1}\n{"id":1}\n')
+        raw, _ = self.run_check(path, '--rule', 'unique_raw:id', expected=1)
+        result = raw['results'][0]
+        self.assertEqual(result['failed_rows'], 2)
+        self.assertEqual(result['examples'], [{'row': 5, 'value': 'null'}, {'row': 7, 'value': 1}])
+        compared, _ = self.invoke('diff', path, path, '--key', 'id')
+        self.assertEqual(compared['missing_key_rows_left'], 3)
+        self.assertEqual(compared['duplicate_key_rows_left'], result['failed_rows'])
+
     def test_unique_memory_budget(self):
         from lib.check import check_source
         from lib.common import DataError
@@ -653,6 +680,48 @@ class TestCheck(CliCase):
         self.assertEqual(payload["data_integrity"]["malformed_rows"], 1)
         payload, _ = self.run_check(path, "--rule", "not_null:id", "--strict-malformed", expected=1)
         self.assertFalse(payload["passed"])
+
+    def test_readiness_xlsx_error_only_rows_are_validated_and_reported(self):
+        rows = (inline_row(1, ["amount"])
+                + '<row r="2"><c r="A2" t="e"><v>#DIV/0!</v></c></row>'
+                + inline_row(3, [None]) + inline_row(4, [25]))
+        book = self.write("xlsx-errors.xlsx", xlsx_bytes((("Orders", rows),)))
+        payload, _ = self.run_check(book, "--rule", "not_null:amount", expected=1)
+        self.assertEqual(payload["scanned_rows"], 2)
+        self.assertEqual(payload["error_cells"], 1)
+        self.assertEqual(payload["results"][0]["failed_rows"], 1)
+        self.assertEqual(payload["results"][0]["examples"], [{"row": 1, "value": None}])
+        self.assertTrue(any("error_cells" in warning for warning in payload["warnings"]))
+
+        payload, _ = self.run_check(book, "--rule", "min_rows:1", "--strict-malformed", expected=1)
+        self.assertFalse(payload["passed"])
+        self.assertEqual(payload["passed_rules"], 1)
+        self.assertEqual(payload["data_integrity"]["error_cells"], 1)
+        self.assertFalse(payload["data_integrity"]["complete"])
+
+        payload, _ = self.run_check(book, "--rule", "min_rows:1", "--require-complete", expected=1)
+        self.assertEqual(payload["coverage_issues"], ["error_cells"])
+        payload, _ = self.run_check(book, "--propose")
+        self.assertTrue(any("error_cells" in warning for warning in payload["warnings"]))
+
+    def test_readiness_check_gate_rejects_a_partial_pass(self):
+        path = self.write("limited.csv", "id,note\n1,ok\n,missing\n")
+        payload, _ = self.run_check(path, "--rule", "not_null:id", "--max-scan-rows", "1")
+        self.assertTrue(payload["passed"])
+        self.assertTrue(payload["truncated"])
+        payload, _ = self.run_check(path, "--rule", "not_null:id", "--max-scan-rows", "1",
+                                    "--require-complete", expected=1)
+        self.assertFalse(payload["passed"])
+        self.assertFalse(payload["coverage_complete"])
+        self.assertEqual(payload["coverage_issues"], ["scan_truncated"])
+        self.assertEqual(payload["failed_rules"], 0)
+        payload, run = self.run_check(path, "--rule", "not_null:id", "--max-scan-rows", "1",
+                                      "--require-complete", "--max-chars", "256", expected=1)
+        self.assertLessEqual(len(run.stdout), 256)
+        self.assertTrue(payload["output_truncated"])
+        self.assertFalse(payload["passed"])
+        self.assertFalse(payload["coverage_complete"])
+        self.assertEqual(payload["coverage_issues"], ["scan_truncated"])
 
 
 if __name__ == "__main__":

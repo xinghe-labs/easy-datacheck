@@ -154,6 +154,59 @@ class TestPii(CliCase):
         self.assertEqual(payload["findings"], [])
         self.assertEqual(payload["pii_columns"], ["full_name", "phone"])
 
+    def test_readiness_detects_chinese_pii_headers_without_matching_cell_patterns(self):
+        path = self.write("local-pii.csv", "客户姓名,家庭住址,用户.手机号码,聯絡電話,邮箱已验证,手机号数量,公司名称,客户编号\n"
+                          "虚构甲,示例城市测试路,8613700138000,,是,1,示例公司,7\n")
+        payload, run = self.run_pii(path, "--fail-on-pii", expected=1)
+        self.assertTrue(payload["has_pii"])
+        self.assertCountEqual(payload["pii_columns"], ["客户姓名", "家庭住址", "用户.手机号码", "聯絡電話"])
+        self.assertEqual(payload["pii_type_counts"], {"phone": 1})
+        self.assertEqual(self.finding(payload, "phone", "用户.手机号码")["examples"],
+                         [{"row": 1, "masked": "861******8000"}])
+        for raw in ("虚构甲", "示例城市测试路", "8613700138000"):
+            self.assertNotIn(raw, run.stdout)
+
+        path = self.write("local-columns-only.csv", "收货人姓名,家庭住址,邮箱已验证\n虚构乙,测试路,是\n")
+        payload, _ = self.run_pii(path, "--fail-on-pii", expected=1)
+        self.assertTrue(payload["has_pii"])
+        self.assertCountEqual(payload["pii_columns"], ["收货人姓名", "家庭住址"])
+        self.assertEqual(payload["findings"], [])
+        path = self.write("passport.csv", "护照号码\n8613700138000\n")
+        payload, _ = self.run_pii(path, "--fail-on-pii", expected=1)
+        self.assertEqual(payload["pii_columns"], ["护照号码"])
+        self.assertEqual(payload["pii_type_counts"], {})
+
+    def test_readiness_pii_gate_rejects_incomplete_no_match_results(self):
+        path = self.write("limited-pii.csv", "id,note\n1,clean\n2,alice@example.org\n")
+        payload, _ = self.run_pii(path, "--fail-on-pii", "--max-scan-rows", "1")
+        self.assertFalse(payload["has_pii"])
+        payload, _ = self.run_pii(path, "--fail-on-pii", "--max-scan-rows", "1", "--require-complete", expected=1)
+        self.assertFalse(payload["has_pii"])
+        self.assertFalse(payload["coverage_complete"])
+        self.assertEqual(payload["coverage_issues"], ["scan_truncated"])
+
+        path = self.write("partial.jsonl", '{"id":1}\nnot-json\n{"id":2}\n')
+        payload, _ = self.run_pii(path, "--require-complete", expected=1)
+        self.assertEqual(payload["coverage_issues"], ["malformed_rows"])
+        path = self.write("clean.csv", "id,note\n1,clean\n")
+        payload, _ = self.run_pii(path, "--require-complete")
+        self.assertTrue(payload["coverage_complete"])
+        self.assertEqual(payload["coverage_issues"], [])
+
+    def test_readiness_pii_gate_reports_oversized_lines_and_truncated_cells(self):
+        from lib.common import MAX_FIELD, MAX_RECORD
+
+        path = self.write("oversized.log", "x" * MAX_RECORD + "\nclean\n")
+        payload, _ = self.run_pii(path, "--require-complete", expected=1)
+        self.assertEqual(payload["oversized_lines"], 1)
+        self.assertEqual(payload["coverage_issues"], ["oversized_lines"])
+        self.assertTrue(payload["warnings"])
+
+        path = self.write("long-cells.jsonl", json.dumps({"note": "x" * (MAX_FIELD + 1)}) + "\n")
+        payload, _ = self.run_pii(path, "--require-complete", expected=1)
+        self.assertEqual(payload["cells_truncated"], 1)
+        self.assertEqual(payload["coverage_issues"], ["cells_truncated"])
+
     def test_plain_log_and_stdin_scanning(self):
         path = self.write("app.log",
                           "2026-01-01T00:00:00Z INFO user alice@example.com phone 13812345678\n"

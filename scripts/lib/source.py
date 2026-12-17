@@ -458,26 +458,27 @@ def _xlsx_cell_value(cell, shared):
     return _xlsx_number(value)
 
 
-def _xlsx_row_values(row, shared, errors):
+def _xlsx_row_values(row, shared):
     values = []
     next_index = 0
+    error_count = 0
     for cell in row:
         if _xlsx_local(cell.tag) != "c":
             continue
         index = _xlsx_column_index(_xlsx_attribute(cell, "r"))
-        if index is not None and index >= MAX_COLUMNS:
-            raise DataError("resource_limit", "Input exceeds the 256-column limit.")
-        if index is None or index < 0:
+        if index is None:
             index = next_index
+        if index >= MAX_COLUMNS:
+            raise DataError("resource_limit", "Input exceeds the 256-column limit.")
         next_index = index + 1
         while len(values) <= index:
             values.append(None)
         value = _xlsx_cell_value(cell, shared)
         if value is _XLSX_ERROR:
-            errors[0] += 1
+            error_count += 1
             value = None
         values[index] = value
-    return values
+    return values, error_count
 
 
 def _xlsx_has_content(values):
@@ -492,15 +493,15 @@ def _xlsx_has_content(values):
     return False
 
 
-def _xlsx_rows(archive, path, shared, errors):
+def _xlsx_rows(archive, path, shared):
     reader = _XlsxReader(archive.open(_xlsx_info(archive, path)), path)
     try:
         for event, element in ET.iterparse(reader, events=("end",)):
             if _xlsx_local(element.tag) != "row":
                 continue
-            values = _xlsx_row_values(element, shared, errors)
+            values, error_count = _xlsx_row_values(element, shared)
             element.clear()
-            yield values
+            yield values, error_count
     except DataError:
         raise
     except (ET.ParseError, LookupError, ValueError) as exc:
@@ -606,13 +607,14 @@ class DataSource:
                     paths = dict(worksheets)
                     shared = _xlsx_shared_strings(archive)
                     header = None
-                    errors = [0]
-                    for values in _xlsx_rows(archive, paths[self.sheet], shared, errors):
-                        if errors[0] > self.error_cells:
-                            self.error_cells = errors[0]
+                    errors = 0
+                    for values, row_errors in _xlsx_rows(archive, paths[self.sheet], shared):
+                        if row_errors:
+                            errors += row_errors
+                            self.error_cells = max(self.error_cells, errors)
                             self.warn("Spreadsheet error cells (e.g. #DIV/0!, #N/A) are treated as"
                                       " null; error_cells counts them.")
-                        if not _xlsx_has_content(values):
+                        if not (header is not None and row_errors) and not _xlsx_has_content(values):
                             continue
                         if header is None:
                             self.apply_headers(values, "XLSX")

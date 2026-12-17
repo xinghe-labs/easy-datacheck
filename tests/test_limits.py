@@ -1,8 +1,10 @@
 import ast
 import json
+import subprocess
+import sys
 from unittest.mock import patch
 
-from support import CliCase, ROOT
+from support import CLI, CliCase, ROOT
 from lib.common import render
 from lib.source import DataSource
 
@@ -117,9 +119,65 @@ class TestLimits(CliCase):
         self.assertTrue(result["output_truncated"])
         self.assertNotIn("error", result)
 
+    def test_budget_fallback_preserves_all_coverage_issues(self):
+        issues = ["scan_truncated", "malformed_rows", "cells_truncated", "error_cells", "oversized_lines",
+                  "duplicate_keys", "missing_keys", "drift_insufficient_sample", "drift_approximate"]
+        payload = {"ok": True, "skill": "easy-datacheck", "command": "diff",
+                   "coverage_complete": False, "coverage_issues": issues}
+        text = render(payload, 256, 16)
+        self.assertLessEqual(len(text), 256)
+        result = json.loads(text)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["output_truncated"])
+        self.assertFalse(result["coverage_complete"])
+        self.assertEqual(result["coverage_issues"], issues)
+
+    def test_release_verdicts_and_error_codes_survive_the_minimum_output_budget(self):
+        clean = self.write('clean.csv', 'id,note\n1,ok\n')
+        flagged = self.write('flagged.csv', 'id,email\n,fixture@example.test\n')
+        baseline = self.write('baseline.csv', 'region\n' + 'north\n' * 100)
+        shifted = self.write('shifted.csv', 'region\n' + 'south\n' * 100)
+        cases = (
+            (('check', clean, '--rule', 'not_null:id'), 0, {'passed': True}),
+            (('check', flagged, '--rule', 'not_null:id'), 1, {'passed': False}),
+            (('pii', clean, '--fail-on-pii'), 0, {'has_pii': False}),
+            (('pii', flagged, '--fail-on-pii', '--require-complete'), 1,
+             {'has_pii': True, 'coverage_complete': True, 'coverage_issues': []}),
+            (('diff', baseline, baseline, '--fail-on-drift', 'major'), 0, {'drift_detected': False}),
+            (('diff', baseline, shifted, '--fail-on-drift', 'major'), 1, {'drift_detected': True}),
+            (('check', clean, '--rule', 'not_null:id', '--propose'), 2, {'error_code': 'conflicting_options'}),
+        )
+        for arguments, expected, fields in cases:
+            with self.subTest(arguments=arguments):
+                run = subprocess.run([sys.executable, '-B', str(CLI), *map(str, arguments),
+                                      '--max-chars', '256', '--cell-chars', '16'],
+                                     cwd=self.directory, capture_output=True, timeout=15)
+                stdout = run.stdout.decode('utf-8')
+                self.assertEqual(run.returncode, expected, (stdout, run.stderr))
+                self.assertLessEqual(len(stdout), 256)
+                self.assertNotIn('\r\n', stdout)
+                result = json.loads(stdout)
+                self.assertEqual(result['ok'], expected != 2)
+                for field, value in fields.items():
+                    actual = result['error']['code'] if field == 'error_code' else result[field]
+                    self.assertEqual(actual, value)
+
+    def test_release_diff_verdict_fits_with_every_diff_coverage_issue(self):
+        issues = ['scan_truncated', 'malformed_rows', 'cells_truncated', 'error_cells',
+                  'duplicate_keys', 'missing_keys', 'drift_insufficient_sample', 'drift_approximate']
+        payload = {'ok': True, 'skill': 'easy-datacheck', 'command': 'diff',
+                   'drift_detected': False, 'drift_severity': 'insufficient_sample',
+                   'key_comparison_complete': False, 'coverage_complete': False, 'coverage_issues': issues}
+        text = render(payload, 256, 16)
+        self.assertLessEqual(len(text), 256)
+        result = json.loads(text)
+        self.assertFalse(result['drift_detected'])
+        self.assertFalse(result['coverage_complete'])
+        self.assertEqual(result['coverage_issues'], issues)
+
     def test_python39_syntax_and_no_external_imports(self):
         allowed = {"argparse", "codecs", "collections", "contextlib", "csv", "datetime", "fnmatch", "gzip", "hashlib", "heapq", "io", "json",
-                   "importlib", "ipaddress", "lib", "math", "os", "pathlib", "platform", "random", "re", "sqlite3", "sys", "tempfile", "threading", "time", "xml", "zipfile", "__future__"}
+                   "importlib", "ipaddress", "lib", "math", "os", "pathlib", "platform", "random", "re", "sqlite3", "sys", "tempfile", "threading", "time", "unicodedata", "xml", "zipfile", "__future__"}
         for path in (ROOT / "scripts").rglob("*.py"):
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 9))
             for node in ast.walk(tree):

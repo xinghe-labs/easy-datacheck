@@ -1,8 +1,13 @@
 # Changelog
 
-## Unreleased
+## v0.2.0 (unreleased)
 
 ### Added
+
+- `unique_raw:col` preserves identifier spelling and source types like `diff --key`; `unique` keeps its original normalized behavior.
+- `diff --strict-privacy` removes key, row and category previews while preserving counts; keyed spill uses per-run digests without raw cell values.
+- Source distributions include the standalone skill and references. CI builds both archives and smoke-tests an offline wheel install and the standalone entrypoint on the full OS matrix.
+- `--require-complete` on `check`, `pii`, and `diff` rejects incomplete scans or comparisons with exit `1` and identifies the reason in `coverage_issues`.
 - `--delimiter CHAR` for `profile`, `check`, `query` and `sample`, plus `--delimiter-left`/`--delimiter-right` for `diff`. Accepts one character or `tab`/`\t`; CSV/TSV readers and DuckDB `read_csv_auto` use the override; other values raise `invalid_arguments`.
 - `query --also PATH` (repeatable) mounts additional local datasets as `data_2`, `data_3`, ... for read-only SQL JOINs. Requires `--sql`; SQLite loads all sources into one `:memory:` database under a shared `--max-load-rows`/64 MiB budget, DuckDB registers `CREATE VIEW data_N` per source (unsupported formats such as `.xlsx` raise `unsupported_operation` and suggest `--engine sqlite`), and results add `tables_loaded` (row counts for SQLite, paths for DuckDB). Single-file responses are unchanged.
 - `query --select` supports `!col`/`!pattern` exclusions and `*`/`?` wildcards via `fnmatch.fnmatchcase`; positives (exact match before glob) expand in column order, then exclusions subtract without duplicates; unmatched patterns raise `unknown_column`, and an empty result raises `invalid_query`.
@@ -35,6 +40,11 @@
 - Tests added: `tests/test_check.py` (rules files, shorthands, JSON rules, exit codes, redacted/suppressed examples, XLSX sheets, `unique` memory budget), delimiter overrides in `tests/test_formats.py`, and `--also` JOINs/budgets plus `--select` patterns in `tests/test_query.py`; `tests/test_pii.py` (validators, masking, exit codes), `tests/test_profile.py` (IQR/extreme outliers, `mostly_numeric`), and `tests/test_diff.py` (`--ignore-columns` globs, numeric/categorical PSI, `--fail-on-drift` exit codes).
 
 ### Fixed
+- Minimal JSON preserves `passed`, `has_pii`, `drift_detected`, coverage status/reasons and exact error codes; output uses one LF on every platform.
+- `diff --key` preserves text and value types, redacts credential key previews, excludes duplicate or missing keys instead of guessing a match, and counts additions/removals without retaining every key preview in memory.
+- Categorical drift switches from exact counts to shared deterministic hash buckets above 256 categories. Identical data no longer drifts merely because its rows were reordered; approximate or insufficient results are flagged even when PSI is zero.
+- XLSX rows containing only error cells still reach validation after the header. `check` preserves reader warnings and `--strict-malformed` rejects spreadsheet errors even if individual rules pass.
+- `pii` recognizes common simplified and traditional Chinese headers; the bare country-code phone heuristic applies only to phone columns, and oversized log lines are reported as coverage gaps.
 - `pii` column-name heuristics missed qualified names, so a masked or empty `user_email`, `customer_phone_primary`, `billing_address`, `address_line_1`, `passport_no` or `phone_2` column was not flagged. A small prefix/suffix vocabulary (`user`, `customer`, `contact`, `billing`, `primary`, `line`, `no`, ...) is stripped before the lookup, while names that merely contain a PII token (`email_verified`, `customer_id`, `company_name`) stay unflagged.
 - XLSX cells holding a spreadsheet error (`#DIV/0!`, `#N/A`) were silently read as null, so an export with broken formulas looked like ordinary missing data. They are still null, but now counted in `error_cells` and reported in `warnings`.
 - `check` rules that name a column absent from the input are rejected with `invalid_rule` (exit `2`, `ok:false`) instead of being reported as failed rows (exit `1`). The message lists the available columns (truncated after 20) so a mistyped name can be corrected from the error alone; `required_columns` keeps its own missing-column verdict and still exits `1`. Column existence is checked once the input's columns are known — after the header for CSV/TSV/XLSX/SQLite/Parquet, after the scan for JSONL/JSON — and covers both `--rules` files and repeatable `--rule` specs. Docs (`SKILL.md`, READMEs, `references/COMMANDS.md`, `references/PROFILE_QUERY.md`) and `tests/test_check.py` updated.

@@ -14,6 +14,8 @@
 npx skills add xinghe-labs/easy-datacheck
 ```
 
+从源码包安装技能时，将解压得到的 `easy_datacheck-<版本>` 目录以 `easy-datacheck` 为名放入智能体的技能目录，并保留 `SKILL.md`、`scripts/`、`references/` 的相对位置。wheel 只安装命令行工具，不安装技能。
+
 在仓库目录执行以下命令；不需要 pip 安装或构建：
 
 ```powershell
@@ -62,6 +64,20 @@ pipx install .
 
 支持 CSV、TSV、JSONL/NDJSON、JSON 数组/对象、SQLite/DB、LOG/TXT、XLSX、Parquet，以及对应的 gzip 文件（Parquet 需可选 `duckdb` 包，`profile`/`sample`/`diff`/`check`/`query` 均可用）。`--delimiter` 可用单个字符、`tab` 或 `\t` 覆盖 CSV/TSV 分隔符（`diff` 用 `--delimiter-left`/`--delimiter-right`）。XLSX 使用仅标准库的 ZIP/XML 读取器，单个解压 XML 条目上限 64 MiB；用 `--sheet` 选择工作表（`diff` 用 `--sheet-left`/`--sheet-right`）；表格错误单元格（`#DIV/0!`、`#N/A`）按空值读取并计入 `error_cells`。文本先检查前 64 KiB，识别 UTF-8、UTF-8 BOM、UTF-16 BOM 或 GB18030（兼容 GBK）；后续解码失败会明确报错。嵌套 JSON 值作为 JSON 文本处理，标量数组/JSONL 元素放在 `value` 列。
 
+## CI 门禁
+
+给 `check`、`pii` 或 `diff` 加上 `--require-complete`，避免扫描不完整时返回成功。扫描截断、坏行、输入单元格被裁剪、XLSX 错误单元格也会判不通过；按键对比还检查缺失键和重复键，启用漂移分析时还会检查样本不足或使用了近似计算。通过 `coverage_complete` 和 `coverage_issues` 区分覆盖不足与规则失败或命中。
+
+```powershell
+python -B scripts/easy-datacheck.py check "订单.xlsx" --rule "not_null:id" --rule "unique_raw:id" --require-complete --json
+python -B scripts/easy-datacheck.py pii "客户.csv" --fail-on-pii --require-complete --json
+python -B scripts/easy-datacheck.py diff "上期.csv" "本期.csv" --key id --strict-privacy --require-complete --json
+```
+
+按键对比保留键的原始类型和文本（如 `001` 与 `1` 不同），缺失键或重复键不参与行级匹配。高基数类别用两侧共享的哈希桶比较，并明确标记近似。PII 能识别 `客户姓名`、`家庭住址` 等常见中文列名，但零命中不等于数据已匿名化。退出码细节见 [COMMANDS.md](references/COMMANDS.md#complete-results-for-automation)。
+
+`unique_raw` 与按键对比使用同一套原值语义，旧的 `unique` 仍按归一化后的值判重。分享差异报告时，用 `diff --strict-privacy` 保留结构和统计，隐藏键、行与类别原值；它不能和 `--float-tol` 同用。
+
 ## 结果边界与安全
 
 输出始终为 UTF-8 JSON，`--json` 显式声明此约定。成功退出码为 0；失败返回 `ok:false` 和错误代码，退出码为 2，诊断写入 stderr。`check` 例外：至少一条规则失败时退出码为 `1`，stdout 仍为 `ok:true`、`passed:false` 并按规则返回证据，stderr 保持为空。规则引用了输入中不存在的列属于 `invalid_rule`（退出 2、`ok:false`），不算规则失败；错误信息会列出可用列（超过 20 个时截断标注）。若 `--max-scan-rows` 在 JSONL/JSON 的某个键出现之前就截断了扫描，该规则不判 `invalid_rule`，而是通过 `unverified_columns` 与 `warnings` 说明，并按数据失败退出 `1`。`pii --fail-on-pii` 与 `diff --fail-on-drift` 同理：命中 PII 或漂移时退出 `1`，stdout 仍为 `ok:true`，stderr 为空。所有数据源保持只读。SQLite 文件使用 `mode=ro` 连接，并开启 `query_only`；额外的语句授权检查拒绝写入、附加数据库和 PRAGMA。
@@ -88,4 +104,4 @@ python -B -m unittest discover -s tests -v
 node ../scripts/verify-ecosystem.mjs --skill .
 ```
 
-CI 覆盖 Windows、macOS、Ubuntu 以及 Python 3.9/3.11。测试无需网络、账号或数据库服务。本项目按独立技能目录分发，可选的 pip/pipx 入口仅作便捷封装。许可证：[MIT](LICENSE)。
+CI 配置覆盖 Windows、macOS、Ubuntu 以及 Python 3.9/3.11。标准库测试无需网络、账号或数据库服务；打包验证与可选 DuckDB 集成测试独立运行。源码包可作为独立技能目录使用，wheel 提供同一命令入口。参见[发布验证](references/RELEASE.md)。许可证：[MIT](LICENSE)。
