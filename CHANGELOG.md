@@ -40,6 +40,7 @@
 - Tests added: `tests/test_check.py` (rules files, shorthands, JSON rules, exit codes, redacted/suppressed examples, XLSX sheets, `unique` memory budget), delimiter overrides in `tests/test_formats.py`, and `--also` JOINs/budgets plus `--select` patterns in `tests/test_query.py`; `tests/test_pii.py` (validators, masking, exit codes), `tests/test_profile.py` (IQR/extreme outliers, `mostly_numeric`), and `tests/test_diff.py` (`--ignore-columns` globs, numeric/categorical PSI, `--fail-on-drift` exit codes).
 
 ### Fixed
+- Capped JSON/JSONL checks fail every rule for an unverified column, including rules that skip null values. Columns seen only in the lookahead row do not count as scanned evidence.
 - Minimal JSON preserves `passed`, `has_pii`, `drift_detected`, coverage status/reasons and exact error codes; output uses one LF on every platform.
 - `diff --key` preserves text and value types, redacts credential key previews, excludes duplicate or missing keys instead of guessing a match, and counts additions/removals without retaining every key preview in memory.
 - Categorical drift switches from exact counts to shared deterministic hash buckets above 256 categories. Identical data no longer drifts merely because its rows were reordered; approximate or insufficient results are flagged even when PSI is zero.

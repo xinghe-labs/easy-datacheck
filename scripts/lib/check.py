@@ -616,36 +616,31 @@ def check_source(source, args):
     states = [_new_state(rule, index, suppressed) for index, rule in enumerate(rules, 1)]
     scanned = 0
     truncated = False
+    fixed_columns = source.format in FIXED_COLUMN_FORMATS
     observed = set()
     with closing(source.rows()) as iterator:
-        # The first row materializes the column set (header for CSV/TSV/XLSX/
-        # SQLite/Parquet, observed keys for JSONL/JSON) before any rule runs.
         pending = next(iterator, _NO_ROW)
-        columns = _ordered_columns(source.columns)
-        unknown = _unknown_rule_columns(rules, columns)
-        if unknown and source.format in FIXED_COLUMN_FORMATS:
-            raise _unknown_column_error(unknown, columns)
+        if fixed_columns:
+            columns = _ordered_columns(source.columns)
+            unknown = _unknown_rule_columns(rules, columns)
+            if unknown:
+                raise _unknown_column_error(unknown, columns)
         while pending is not _NO_ROW:
             if scanned >= max_scan_rows:
                 truncated = True
                 break
             scanned += 1
-            observed.update(pending.keys())
+            if not fixed_columns:
+                observed.update(pending)
             for state, rule in zip(states, rules):
                 _evaluate_row(state, rule, pending, scanned, max_examples, cell_chars)
             pending = next(iterator, _NO_ROW)
-    columns = _ordered_columns(source.columns, observed)
     unverified = []
-    if unknown:
-        # JSONL/JSON keys can appear after the first row; only a column that was
-        # never observed in the scanned window is a rule error.
-        remaining = _unknown_rule_columns(rules, columns)
-        if remaining and truncated:
-            # The scan stopped before the keys could be verified, so the rule may
-            # still be valid; report it instead of rejecting the run as invalid_rule.
-            unverified = remaining
-        elif remaining:
-            raise _unknown_column_error(remaining, columns)
+    if not fixed_columns:
+        columns = [column for column in source.columns if column in observed]
+        unverified = _unknown_rule_columns(rules, columns)
+        if unverified and not truncated:
+            raise _unknown_column_error(unverified, columns)
     warnings = list(source.warnings)
     if unverified:
         names = ", ".join(sorted({column for _, _, column in unverified}))
@@ -653,8 +648,12 @@ def check_source(source, args):
             "Rule column(s) not observed before the scan stopped at %s rows: %s. "
             "A missing column is rejected as invalid_rule only after a complete scan; "
             "raise --max-scan-rows to verify." % (scanned, clipped(names, 160)))
+    unverified_indexes = {index for index, _, _ in unverified}
     for state, rule in zip(states, rules):
         _finalize(state, rule, scanned, truncated, columns)
+        if state["index"] in unverified_indexes:
+            state["passed"] = False
+            state["note"] = "Column was not observed in the scanned rows."
     failed = sum(1 for state in states if not state["passed"])
     integrity = _data_integrity(source, strict_malformed, truncated)
     return {

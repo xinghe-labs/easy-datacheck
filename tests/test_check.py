@@ -480,6 +480,30 @@ class TestCheck(CliCase):
         self.assertEqual(payload["warnings"], [])
         self.assertTrue(payload["passed"])
 
+    def test_unverified_value_rules_fail_even_when_a_lookahead_row_has_the_column(self):
+        rows = ['{"id":1}', '{"id":2}', '{"id":3,"amount":12}']
+        inputs = (("rows.jsonl", "\n".join(rows) + "\n"), ("rows.json", "[" + ",".join(rows) + "]"))
+        rules = ("not_null:id", "unique:amount", "unique_raw:amount", "type:amount:number",
+                 "min:amount:0", "required_columns:amount")
+        rule_args = [argument for rule in rules for argument in ("--rule", rule)]
+        for name, content in inputs:
+            path = self.write(name, content)
+            for cap in ("1", "2"):
+                with self.subTest(name=name, cap=cap):
+                    payload, _ = self.run_check(path, *rule_args, "--max-scan-rows", cap, expected=1)
+                    self.assertFalse(payload["passed"])
+                    self.assertEqual(set(payload["unverified_columns"]), {"amount"})
+                    self.assertEqual(payload["failed_rules"], 5)
+                    self.assertEqual(
+                        [result["passed"] for result in payload["results"]],
+                        [True, False, False, False, False, False],
+                    )
+                    self.assertEqual(payload["results"][-1]["missing_columns"], ["amount"])
+                    self.assertEqual(payload["results"][1]["failed_rows"], 0)
+            payload, _ = self.run_check(path, *rule_args)
+            self.assertTrue(payload["passed"])
+            self.assertEqual(payload["unverified_columns"], [])
+
     def test_unknown_column_does_not_change_aggregate_rules(self):
         path = self.write("agg.csv", "id\n1\n2\n")
         payload, _ = self.run_check(
