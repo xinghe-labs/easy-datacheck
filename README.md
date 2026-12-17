@@ -41,11 +41,13 @@ Use `python3` if your system does not expose `python`. Paths are resolved indepe
 Optionally, install a global `easy-datacheck` command (the package still has zero runtime dependencies; direct script usage above is unchanged):
 
 ```bash
-pip install --no-build-isolation -e .
+python -m pip install .
 easy-datacheck doctor --json
 # or install into an isolated environment:
 pipx install .
 ```
+
+Installing from a checkout can fetch build tooling. To install offline, use `python -m pip install --no-index --no-deps /path/to/easy_datacheck-0.2.0-py3-none-any.whl` with the built wheel.
 
 ## Commands
 

@@ -620,6 +620,11 @@ class DataSource:
                             self.apply_headers(values, "XLSX")
                             header = len(self.columns)
                             continue
+                        extra_cells = sum(_xlsx_has_content((value,)) for value in values[header:])
+                        if extra_cells:
+                            self.cells_truncated += extra_cells
+                            self.warn("Non-empty XLSX cells beyond the header width were omitted;"
+                                      " cells_truncated counts them.")
                         row = list(values[:header]) + [None] * max(0, header - len(values))
                         yield self.normalize(dict(zip(self.columns, row)))
                 except DataError:

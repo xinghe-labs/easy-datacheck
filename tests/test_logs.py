@@ -178,6 +178,20 @@ class TestLogs(CliCase):
         self.assertTrue(any("ValueError: boom" in group["sample"] for group in result["groups"]))
         self.assertTrue(any("recovered" in group["sample"] for group in result["groups"]))
 
+    def test_json_group_upgrades_its_sample_to_the_first_stack(self):
+        rows = [{"level": "error", "msg": "request failed"},
+                {"level": "error", "msg": "request failed",
+                 "stack": "Traceback (most recent call last):\nValueError: token=private-value"},
+                {"level": "error", "msg": "request failed", "stack": "TypeError: later failure"}]
+        path = self.write("merged-json.log", "\n".join(json.dumps(row) for row in rows) + "\n")
+        payload, run = self.invoke("logs", path, "--cell-chars", "4096")
+        self.assertEqual(payload["matched_events"], 3)
+        self.assertEqual(len(payload["groups"]), 1)
+        self.assertEqual(payload["groups"][0]["count"], 3)
+        self.assertIn("ValueError", payload["groups"][0]["sample"])
+        self.assertNotIn("later failure", payload["groups"][0]["sample"])
+        self.assertNotIn("private-value", run.stdout)
+
     def test_json_structured_logs_are_redacted_and_do_not_break_plain_text(self):
         path = self.write("mixed.log", json.dumps({"level": "info", "msg": "token=raw-secret"}) + "\n"
                                          + 'Traceback (most recent call last):\n  File "a.py", line 1\nValueError: plain\n'

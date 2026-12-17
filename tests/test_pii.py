@@ -207,6 +207,27 @@ class TestPii(CliCase):
         self.assertEqual(payload["cells_truncated"], 1)
         self.assertEqual(payload["coverage_issues"], ["cells_truncated"])
 
+    def test_xlsx_extra_cells_cannot_pass_the_complete_coverage_gate(self):
+        from test_formats import xlsx_bytes
+
+        header = '<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c></row>'
+        row = ('<row r="2"><c r="A2"><v>1</v></c>'
+               '<c r="B2" t="inlineStr"><is><t>alice@example.org</t></is></c></row>')
+        path = self.write("extra-cells.xlsx", xlsx_bytes((("Sheet1", header + row),)))
+        payload, _ = self.run_pii(path, "--fail-on-pii", "--require-complete", expected=1)
+        self.assertFalse(payload["has_pii"])
+        self.assertFalse(payload["coverage_complete"])
+        self.assertEqual(payload["coverage_issues"], ["cells_truncated"])
+        self.assertEqual(payload["cells_truncated"], 1)
+        self.assertIn("beyond the header width", payload["warnings"][0])
+
+        blank = ('<row r="2"><c r="A2"><v>1</v></c>'
+                 '<c r="B2" t="inlineStr"><is><t> </t></is></c><c r="C2"/></row>')
+        path = self.write("formatted-cells.xlsx", xlsx_bytes((("Sheet1", header + blank),)))
+        payload, _ = self.run_pii(path, "--fail-on-pii", "--require-complete")
+        self.assertTrue(payload["coverage_complete"])
+        self.assertEqual(payload["cells_truncated"], 0)
+
     def test_plain_log_and_stdin_scanning(self):
         path = self.write("app.log",
                           "2026-01-01T00:00:00Z INFO user alice@example.com phone 13812345678\n"

@@ -253,7 +253,8 @@ class LogReader:
                 lines.append(json_text(payload[key]))
         text = "\n".join(lines)
         event = {"severity": severity, "time": time, "text": text[:EVENT_CHARS], "first": [],
-                 "last": deque(maxlen=8), "traceback": False, "stack": False, "terminal": False,
+                 "last": deque(maxlen=8), "traceback": False,
+                 "stack": any(payload.get(key) for key in ("stack", "traceback")), "terminal": False,
                  "grep_match": self.grep is None or any(self.grep.search(item) for item in lines),
                  "sample_truncated": len(text) > EVENT_CHARS, "go_stack": False, "chain": False,
                  "ids": extract_ids_from_payload(payload), "root_cause": None}

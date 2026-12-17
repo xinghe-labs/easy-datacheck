@@ -43,11 +43,13 @@ Linux/macOS 可将 `python` 换成 `python3`。脚本可从任意工作目录运
 也可选装全局 `easy-datacheck` 命令（运行时仍无第三方依赖，上述直接调用方式不受影响）：
 
 ```bash
-pip install --no-build-isolation -e .
+python -m pip install .
 easy-datacheck doctor --json
 # 或安装到隔离环境：
 pipx install .
 ```
+
+从源码安装可能会下载构建工具。离线安装请使用已构建的 wheel：`python -m pip install --no-index --no-deps /path/to/easy_datacheck-0.2.0-py3-none-any.whl`。
 
 ## 选择命令
 
