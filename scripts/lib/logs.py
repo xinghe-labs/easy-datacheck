@@ -143,6 +143,8 @@ class LogReader:
             for line in bounded_lines(stream):
                 if self.lines >= self.max_lines:
                     self.truncated = True
+                    if current is not None:
+                        current["sample_truncated"] = True
                     break
                 self.lines += 1
                 if line is None:

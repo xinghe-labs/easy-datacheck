@@ -69,19 +69,32 @@ class DataError(Exception):
         self.code = code
 
 
-def redact(text):
-    text = str(text)
-    text = re.sub(r"(?i)\bBearer\s+[^\s,;\"'<>]+", "Bearer [REDACTED]", text)
-    text = re.sub(r"(?i)(\bauthorization\s*[:=]\s*)Basic\s+[^\s,;\"'<>]+", r"\1[REDACTED]", text)
-    text = re.sub(r"(?i)(https?://)[^\s/@:]+:[^\s/@]+@", r"\1[REDACTED]@", text)
-    text = re.sub(
+def _redact_value(match):
+    return match[1] + "[REDACTED]"
+
+
+def _redact_url_credentials(match):
+    return match[1] + "[REDACTED]@"
+
+
+REDACTIONS = (
+    (re.compile(r"(?i)\bBearer\s+[^\s,;\"'<>]+"), "Bearer [REDACTED]"),
+    (re.compile(r"(?i)(\bauthorization\s*[:=]\s*)Basic\s+[^\s,;\"'<>]+"), _redact_value),
+    (re.compile(r"(?i)(https?://)[^\s/@:]+:[^\s/@]+@"), _redact_url_credentials),
+    (re.compile(
         r"(?i)([\"']?(?:api[-_]?key|access[-_]?key|secret[-_]?key|password|passwd|pwd|"
         r"(?:access[-_]?|refresh[-_]?|auth[-_]?)?token|secret|authorization)[\"']?\s*[:=]\s*)"
-        r"(?:\"[^\"]*\"|'[^']*'|[^\s,;&}]+)",
-        r"\1[REDACTED]", text,
-    )
-    return re.sub(r"\b(?:sk-[A-Za-z0-9_-]{12,}|AKIA[A-Z0-9]{16}|gh[pousr]_[A-Za-z0-9]{16,})\b",
-                  "[REDACTED]", text)
+        r"(?:\"[^\"]*\"|'[^']*'|[^\s,;&}]+)"
+    ), _redact_value),
+    (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|AKIA[A-Z0-9]{16}|gh[pousr]_[A-Za-z0-9]{16,})\b"), "[REDACTED]"),
+)
+
+
+def redact(text):
+    text = str(text)
+    for pattern, replacement in REDACTIONS:
+        text = pattern.sub(replacement, text)
+    return text
 
 
 def clipped(value, limit=DEFAULT_CELL):

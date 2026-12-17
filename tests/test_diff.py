@@ -143,6 +143,42 @@ class TestDiff(CliCase):
         self.assertEqual(result['rows_changed_count'], 3)
         self.assertEqual(len(result['rows_changed']), 2)
 
+    def test_keyed_candidates_keep_counts_and_redacted_preview_order(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from lib.diff import diff_sources
+        from lib.source import DataSource
+
+        left = self.write('left.jsonl',
+                          '{"id":"001","amount":"1.00","note":" Same ","optional":null,"updated_at":"before"}\n'
+                          '{"id":"3","note":"北京","token":"synthetic-left"}\n'
+                          '{"id":"1","amount":"2.00"}\n'
+                          '{"id":"equal","amount":"0.00"}\n')
+        right = self.write('right.jsonl',
+                           '{"id":"1","amount":"4.00"}\n'
+                           '{"id":"equal","amount":"0.00"}\n'
+                           '{"id":"3","note":"上海","token":"synthetic-right","optional":null}\n'
+                           '{"note":"same","id":"001","amount":"1.05","updated_at":"after"}\n')
+        args = SimpleNamespace(key='id', max_scan_rows=10, limit=1, cell_chars=200,
+                               trim=True, ignore_case=True, float_tol=0.1, ignore_columns='*_at')
+        for expected_store, budget in (('memory', 64 * 1024 * 1024), ('disk', 1), ('disk', 1200)):
+            with self.subTest(budget=budget), patch('lib.diff.DIFF_BYTES', budget), patch(
+                'lib.diff.tempfile.tempdir', str(self.directory)
+            ):
+                result = diff_sources(DataSource(left), DataSource(right), args)
+                self.assertEqual(result['key_store'], expected_store)
+                self.assertTrue(result['key_comparison_complete'])
+                self.assertEqual(result['rows_changed_count'], 2)
+                self.assertEqual(result['keys_added_count'], 0)
+                self.assertEqual(result['keys_removed_count'], 0)
+                self.assertEqual(result['rows_changed'], [{
+                    'key': '3', 'changed_columns': ['note', 'token'], 'changed_columns_truncated': False,
+                    'left': {'id': '3', 'note': '北京', 'token': '[REDACTED]'},
+                    'right': {'id': '3', 'note': '上海', 'token': '[REDACTED]'},
+                }])
+                self.assertEqual(list(self.directory.glob('easy-datacheck-keys-*.sqlite')), [])
+
     def test_sqlite_table_required_and_selected(self):
         db1 = self.directory / 'a.db'
         db2 = self.directory / 'b.db'

@@ -133,6 +133,37 @@ class TestLogs(CliCase):
         self.assertTrue(result["truncated"])
         self.assertIsNone(result["line_count"])
 
+    def test_scan_cap_marks_a_buffered_stack_sample_as_potentially_incomplete(self):
+        path = self.write("capped-stack.log", "2026-01-01T00:00:00Z INFO import starting\n"
+                          "2026-01-01T00:00:01Z ERROR import failed request_id=batch-1\n"
+                          "Traceback (most recent call last):\n"
+                          '  File "import_batch.py", line 10, in main\n'
+                          "ValueError: missing input mapping\n")
+        result, _ = self.invoke("logs", path, "--trace", "batch-1", "--max-scan-rows", "3")
+        self.assertEqual(result["scanned_lines"], 3)
+        self.assertEqual(result["matched_events"], 1)
+        self.assertTrue(result["truncated"])
+        for evidence in (result["first_error"], result["groups"][0], result["trace_timeline"][0]):
+            self.assertTrue(evidence["sample_truncated"])
+            self.assertNotIn("missing input mapping", evidence["sample"])
+
+        result, _ = self.invoke("logs", path, "--max-scan-rows", "5")
+        self.assertFalse(result["truncated"])
+        self.assertFalse(result["first_error"]["sample_truncated"])
+        self.assertIn("missing input mapping", result["first_error"]["sample"])
+
+    def test_scan_cap_does_not_mark_a_finished_event_as_incomplete(self):
+        structured = self.write("structured.log", '{"level":"error","message":"first"}\n'
+                                '{"level":"error","message":"second"}\n')
+        first_shard = self.write("first.log", "2026-01-01T00:00:01Z ERROR first shard\n")
+        next_shard = self.write("next.log", "2026-01-01T00:00:02Z ERROR second shard\n")
+        for path, options in ((structured, ()), (first_shard, ("--also", next_shard))):
+            with self.subTest(path=path):
+                result, _ = self.invoke("logs", path, *options, "--max-scan-rows", "1")
+                self.assertTrue(result["truncated"])
+                self.assertEqual(result["matched_events"], 1)
+                self.assertFalse(result["first_error"]["sample_truncated"])
+
     def test_invalid_log_filters_are_structured(self):
         path = self.write("x.log", "ERROR test\n")
         for flags, code in ((("--grep", "["), "invalid_regex"), (("--since", "yesterday"), "invalid_time"),
@@ -149,8 +180,20 @@ class TestLogs(CliCase):
         self.assertTrue(result["output_truncated"])
 
     def test_redact_header_and_key_spellings(self):
-        for value in ('Authorization: Bearer abcdef', 'Authorization: Basic abcdef', 'api-key="secret value"', "password='a b c'", "token=abc&next=2", "sk-abcdefghijklmnop"):
-            self.assertIn("[REDACTED]", redact(value))
+        for value, expected in (
+            ("bEaReR abcdef", "Bearer [REDACTED]"),
+            ("Authorization: Basic abcdef", "Authorization: [REDACTED]"),
+            ("https://user:secret@example.test/a", "https://[REDACTED]@example.test/a"),
+            ('api-key="secret value"', "api-key=[REDACTED]"),
+            ("password='a b c'", "password=[REDACTED]"),
+            ("token=abc&next=2", "token=[REDACTED]&next=2"),
+            ("sk-abcdefghijklmnop", "[REDACTED]"),
+            ("AKIAABCDEFGHIJKLMNOP", "[REDACTED]"),
+            ("ghp_abcdefghijklmnop", "[REDACTED]"),
+            ("订单 001 remain unchanged", "订单 001 remain unchanged"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(redact(value), expected)
 
     def test_go_slash_and_clf_timestamps_start_new_events(self):
         path = self.write("slash.log", "2026/12/09 12:00:00 ERROR first one\n"

@@ -73,6 +73,12 @@ class TestDuckDbIntegration(CliCase):
         self.assertEqual(result["rows_changed_count"], 1)
         self.assertEqual(result["rows_changed"][0]["key"], 2)
 
+    def test_parquet_supports_literal_key_checks(self):
+        result, _ = self.invoke("check", self.left, "--rule", "unique_raw:id", "--require-complete")
+        self.assertEqual(result["scanned_rows"], 4)
+        self.assertTrue(result["passed"])
+        self.assertTrue(result["coverage_complete"])
+
     def test_real_duckdb_error_becomes_clean_sql_error(self):
         result, run = self.invoke("query", self.left, "--engine", "duckdb", "--sql", "SELECT * FRM data", ok=False)
         self.assertEqual(run.returncode, 2)

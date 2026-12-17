@@ -1,11 +1,27 @@
 # easy-datacheck command reference
 
-All examples run from the skill directory. Input paths may be absolute or relative to the current working directory; quoting supports spaces and Chinese characters. Python >= 3.9 and the standard library are the only runtime requirements.
+Reference examples run from the skill directory. To run from your data directory, use an absolute path to the script. Input paths resolve relative to the current working directory; quote paths with spaces or Chinese characters. Python 3.9+ and the standard library suffice for core commands; Parquet uses optional DuckDB.
 
 Load command details only as needed:
 
-- [PROFILE_QUERY.md](PROFILE_QUERY.md): `profile`, `query`, `diff` and `check` flags, rule specs, examples, approximations, and SQL safety.
+- [PROFILE_QUERY.md](PROFILE_QUERY.md): `profile`, `query`, `diff`, `check` and `pii` flags, rule specs, examples, approximations, and SQL safety.
 - [SAMPLE_LOGS.md](SAMPLE_LOGS.md): `sample` and `logs` flags, sampling semantics, redaction, and stack clustering.
+
+## Locate the bundled CLI
+
+Prefer the directory containing the `SKILL.md` that was loaded. If that path is unknown, look for `scripts/easy-datacheck.py` in the repository checkout, `./easy-datacheck`, or the local installation under `~/.agents/skills/easy-datacheck`, `~/.claude/skills/easy-datacheck`, or `~/.codex/skills/easy-datacheck`. OpenCode commonly uses `~/.config/opencode/skills/easy-datacheck`.
+
+Use the resolved script path with the interpreter on `PATH`; substitute `python3` if that is the local command. Run a health probe when diagnosing setup or checking whether DuckDB is present:
+
+```bash
+python -B "/absolute/skill/path/scripts/easy-datacheck.py" doctor --json
+```
+
+```powershell
+python -B (Join-Path $SkillDir 'scripts/easy-datacheck.py') doctor --json
+```
+
+In PowerShell, set `$SkillDir` to the resolved skill directory first. The script works from the data directory without `pip install` or a build. Install no optional dependency without user approval.
 
 ## Common interface
 
