@@ -14,7 +14,22 @@ Agent 使用说明见 [SKILL.md](SKILL.md)，完整参数与结果语义见 [COM
 npx skills add xinghe-labs/easy-datacheck
 ```
 
-从源码包安装技能时，将解压得到的 `easy_datacheck-<版本>` 目录以 `easy-datacheck` 为名放入智能体的技能目录，并保留 `SKILL.md`、`scripts/`、`references/` 的相对位置。wheel 只安装命令行工具，不安装技能。
+这个安装命令需要 Node.js 22.20+ 和 npm（含 `npx`）。运行 Skill 只需要 Python 3.9+，不依赖 Node.js。
+
+### 手动下载（可选）
+
+需要离线安装时，可用 GitHub CLI 从 [Releases](https://github.com/xinghe-labs/easy-datacheck/releases/latest) 下载：
+
+```bash
+gh release download --repo xinghe-labs/easy-datacheck --pattern "easy_datacheck-*.tar.gz" --pattern "easy_datacheck-*.whl" --pattern "SHA256SUMS.txt"
+```
+
+只保留所需文件对应的 `--pattern`；要固定版本，在 `download` 后加发布标签。
+
+- 源码包 `easy_datacheck-<版本>.tar.gz` 用于安装 Skill。解压后将目录改名为 `easy-datacheck`，放入智能体的技能目录，保留 `SKILL.md`、`scripts/`、`references/` 的相对位置。
+- wheel 只安装命令行工具，不安装 Skill；`SHA256SUMS.txt` 用于校验这两个包。GitHub 自动生成的两份 `Source code` 快照不需要下载。
+
+## 运行
 
 在仓库目录执行以下命令；不需要 pip 安装或构建：
 
@@ -49,7 +64,7 @@ easy-datacheck doctor --json
 pipx install .
 ```
 
-从源码安装可能会下载构建工具。离线安装请使用已构建的 wheel：`python -m pip install --no-index --no-deps /path/to/easy_datacheck-0.2.0-py3-none-any.whl`。
+从源码安装可能会下载构建工具。离线安装时，在下载目录运行 `python -m pip install --no-index --no-deps "easy_datacheck-<版本>-py3-none-any.whl"`，将 `<版本>` 替换为实际文件名中的版本号。
 
 ## 选择命令
 
@@ -99,6 +114,8 @@ python -B scripts/easy-datacheck.py diff "上期.csv" "本期.csv" --key id --st
 ```powershell
 python -B -m unittest discover -s tests -v
 ```
+
+参见 [Agent 场景评测](references/EVALUATION.md)复测自然语言任务，或运行[性能基准](references/BENCHMARKS.md)记录耗时和进程峰值内存。
 
 如果下面的可选工作区验证脚本存在：
 

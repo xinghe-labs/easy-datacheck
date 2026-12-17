@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.1 (2026-12-17)
+
+- Mark a buffered log event's sample as potentially incomplete when the physical-line cap is reached inside the event.
+- Speed up keyed diffs by serializing each preview once and skipping unchanged matches before decoding their previews. Preserve literal keys, counts and privacy behavior.
+- Shorten the Agent Skill entry point; add blind Agent scenarios, a transcript auditor, and reproducible time and memory benchmarks.
+- Retain the smoke-tested wheel and source archive from the cross-platform CI run. Document direct downloads and offline installation in both READMEs.
+
 ## v0.2.0 (2026-12-17)
 
 ### Added

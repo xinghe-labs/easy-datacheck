@@ -14,16 +14,22 @@ Agent instructions: [SKILL.md](SKILL.md). Full command reference: [COMMANDS.md](
 npx skills add xinghe-labs/easy-datacheck
 ```
 
-Installation requires `npx` (included with Node.js/npm). Running the Skill requires Python 3.9+.
+This installer uses `npx` from Node.js 22.20+ with npm. Running the installed Skill requires Python 3.9+, not Node.js.
 
 ### Release downloads (optional)
 
-Use the [Release assets](https://github.com/xinghe-labs/easy-datacheck/releases/tag/v0.2.0) only if you want to install v0.2.0 manually:
+Use the [Release assets](https://github.com/xinghe-labs/easy-datacheck/releases/latest) only for manual or offline installation. To download the published files with the GitHub CLI:
+
+```bash
+gh release download --repo xinghe-labs/easy-datacheck --pattern "easy_datacheck-*.tar.gz" --pattern "easy_datacheck-*.whl" --pattern "SHA256SUMS.txt"
+```
+
+Omit the patterns for files you do not need. Add the release tag after `download` to pin a version.
 
 | File | Purpose |
 | --- | --- |
-| `easy_datacheck-0.2.0.tar.gz` | Manual Skill installation: extract, rename the folder to `easy-datacheck`, and place it in your agent's skills directory. Keep `SKILL.md`, `scripts/`, and `references/` together. |
-| `easy_datacheck-0.2.0-py3-none-any.whl` | Installs the Python CLI only. For offline installation, use the wheel command below. |
+| `easy_datacheck-<version>.tar.gz` | Manual Skill installation: extract, rename the folder to `easy-datacheck`, and place it in your agent's skills directory. Keep `SKILL.md`, `scripts/`, and `references/` together. |
+| `easy_datacheck-<version>-py3-none-any.whl` | Installs the Python CLI only. For offline installation, use the wheel command below. |
 | `SHA256SUMS.txt` | Optional integrity checks for the wheel and packaged source. |
 | `Source code (zip)` / `Source code (tar.gz)` | GitHub-generated tag snapshots; neither is needed for the installation methods above. |
 
@@ -60,7 +66,7 @@ easy-datacheck doctor --json
 pipx install .
 ```
 
-Installing from a checkout can fetch build tooling. To install offline, use `python -m pip install --no-index --no-deps /path/to/easy_datacheck-0.2.0-py3-none-any.whl` with the built wheel.
+Installing from a checkout can fetch build tooling. To install offline, run `python -m pip install --no-index --no-deps "easy_datacheck-<version>-py3-none-any.whl"` from the download directory, replacing `<version>` with the downloaded file's version.
 
 ## Commands
 
@@ -108,6 +114,8 @@ Secret redaction is enabled in normal outputs and errors. `logs --no-redact` del
 ```powershell
 python -B -m unittest discover -s tests -v
 ```
+
+See [Agent scenario evaluation](references/EVALUATION.md) for blind natural-language tasks and [performance benchmarks](references/BENCHMARKS.md) for reproducible timing and peak memory.
 
 If the optional workspace verifier is available at the path below:
 

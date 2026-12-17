@@ -41,9 +41,8 @@ def _numeric_value(value):
     return None
 
 
-def _row_memory(preview, digests, numerics=None):
-    return (len(json.dumps(preview, ensure_ascii=False).encode("utf-8"))
-            + len(preview) * 96 + len(digests) * 64 + len(numerics or {}) * 64 + 128)
+def _row_memory(preview, preview_fields, digests, numerics):
+    return len(preview.encode("utf-8")) + preview_fields * 96 + len(digests) * 64 + len(numerics) * 64 + 128
 
 
 class _KeyStore:
@@ -104,12 +103,10 @@ class _KeyStore:
 
     def _spill(self):
         self._connect()
-        pending = [(side, key_text, entry)
-                   for side in ("left", "right")
-                   for key_text, entry in self.rows[side].items()]
-        self.rows = {"left": {}, "right": {}}
-        for side, key_text, entry in pending:
-            self._insert(side, key_text, entry)
+        for side, bucket in self.rows.items():
+            for key_text, entry in bucket.items():
+                self._insert(side, key_text, entry)
+            bucket.clear()
 
     def _insert(self, side, key_text, entry):
         return self.connection.execute(
@@ -117,30 +114,32 @@ class _KeyStore:
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (side, entry["seq"], key_text,
              None if entry["key"] is None else json.dumps(entry["key"], ensure_ascii=False),
-             json.dumps(entry["preview"], ensure_ascii=False),
+             entry["preview"],
              json.dumps({name: digest.hex() for name, digest in entry["digests"].items()}),
              json.dumps(entry["numerics"], ensure_ascii=False), bool(entry.get("duplicate"))))
 
     @staticmethod
     def _entry(display, preview, digests, numerics):
         return {"key": None if display is None else json.loads(display),
-                "preview": json.loads(preview),
+                "preview": preview,
                 "digests": {name: bytes.fromhex(value) for name, value in json.loads(digests).items()},
                 "numerics": json.loads(numerics)}
 
-    def matches(self):
-        """Yield pairs whose keys appear exactly once on both sides."""
+    def possible_changes(self):
+        """Yield unique matches unless their stored digests already agree."""
         if self.connection is None:
             right = self.rows["right"]
             for key_text, entry in self.rows["left"].items():
                 other = right.get(key_text)
-                if other is not None and not (entry.get("duplicate") or other.get("duplicate")):
+                if (other is not None and not (entry.get("duplicate") or other.get("duplicate"))
+                        and entry["digests"] != other["digests"]):
                     yield entry, other
             return
         cursor = self.connection.execute(
             "SELECT l.display, l.preview, l.digests, l.numerics, r.preview, r.digests, r.numerics"
             " FROM keys AS l JOIN keys AS r ON r.key = l.key"
             " WHERE l.side = 'left' AND r.side = 'right' AND l.duplicate = 0 AND r.duplicate = 0"
+            " AND l.digests <> r.digests"
             " ORDER BY l.seq")
         for display, preview, digests, numerics, right_preview, right_digests, right_numerics in cursor:
             yield (self._entry(display, preview, digests, numerics),
@@ -270,13 +269,15 @@ def _scan(source, max_scan_rows, key=None, cell_chars=200, trim=False, ignore_ca
                         number = _numeric_value(row.get(name))
                         if number is not None:
                             numerics[name] = number
+                preview_json = json.dumps(preview, ensure_ascii=False)
                 entry = {
                     "key": None if strict_privacy else "[REDACTED]" if secret_key else sanitize(key_value, cell_chars),
-                    "preview": preview,
+                    "preview": preview_json,
                     "digests": digests,
                     "numerics": numerics,
                 }
-                if not store.add(side, key_text, entry, _row_memory(preview, digests, numerics)):
+                cost = _row_memory(preview_json, len(preview), digests, numerics) if store.mode == "memory" else 0
+                if not store.add(side, key_text, entry, cost):
                     duplicate_keys += 1
     for name in list(source.columns):
         if name not in seen:
@@ -522,7 +523,7 @@ def _compare_sources(left, right, args, store, strict_privacy):
         changed_count = 0
         shared = [name for name in common if name != args.key and name not in ignored]
         null_digest = value_digest(None, hash_key=hash_key)
-        for left_entry, right_entry in store.matches():
+        for left_entry, right_entry in store.possible_changes():
             left_digests = left_entry["digests"]
             right_digests = right_entry["digests"]
             diffs = []
@@ -539,8 +540,8 @@ def _compare_sources(left, right, args, store, strict_privacy):
             if diffs:
                 changed_count += 1
                 if len(changed) < preview_limit:
-                    left_row = left_entry["preview"]
-                    right_row = right_entry["preview"]
+                    left_row = json.loads(left_entry["preview"])
+                    right_row = json.loads(right_entry["preview"])
                     changed.append({
                         "key": left_entry["key"],
                         "changed_columns": diffs[:20],
