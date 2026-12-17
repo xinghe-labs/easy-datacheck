@@ -36,8 +36,29 @@ def access_log_severity(line):
     return None
 
 
+TRACEBACK_HEAD = "Traceback (most recent call last):"
+
+
+def exception_head(event):
+    """Return the terminal exception line of a stack, normalized."""
+    for line in reversed(event["first"] + list(event["last"])):
+        if EXCEPTION_RE.match(line):
+            return line
+    return ""
+
+
 def event_signature(event):
-    return clipped(" | ".join(event["first"] + list(event["last"])), 2048)
+    """Group key: the normalized first line, never the stack body.
+
+    Stack frames carry line numbers and ids, so including them split the same
+    message into separate groups depending on whether a traceback followed it.
+    A header-less traceback has no message of its own, so it keys on its
+    terminal exception line instead (otherwise all such stacks would merge).
+    """
+    head = event["first"][0] if event["first"] else ""
+    if not head or head.startswith(TRACEBACK_HEAD):
+        head = exception_head(event) or head
+    return clipped(head, 2048)
 
 
 def extract_ids_from_text(text):
@@ -232,7 +253,8 @@ class LogReader:
                 lines.append(json_text(payload[key]))
         text = "\n".join(lines)
         event = {"severity": severity, "time": time, "text": text[:EVENT_CHARS], "first": [],
-                 "last": deque(maxlen=8), "traceback": False, "stack": False, "terminal": False,
+                 "last": deque(maxlen=8), "traceback": False,
+                 "stack": any(payload.get(key) for key in ("stack", "traceback")), "terminal": False,
                  "grep_match": self.grep is None or any(self.grep.search(item) for item in lines),
                  "sample_truncated": len(text) > EVENT_CHARS, "go_stack": False, "chain": False,
                  "ids": extract_ids_from_payload(payload), "root_cause": None}
@@ -349,6 +371,12 @@ def analyze_logs(source, args, profile=False):
                                  "sample_truncated": event["sample_truncated"]}
         group = groups[signature]
         group["count"] += 1
+        if event["stack"] and "\n" not in group["sample"]:
+            # A merged group may start with the bare message and later gain a
+            # stack; keep the richer sample so the operator sees the frames.
+            sample = event["text"].strip()
+            group["sample"] = redact(sample) if redact_secrets else sample
+            group["sample_truncated"] = event["sample_truncated"]
         root_cause = _root_cause(event["root_cause"], redact_secrets)
         if root_cause is not None:
             group["root_cause"] = root_cause

@@ -14,6 +14,8 @@ Clone or copy this repository, or install the skill through the ecosystem:
 npx skills add xinghe-labs/easy-datacheck
 ```
 
+To install from the source archive as an Agent Skill, put the extracted `easy_datacheck-<version>` folder in your agent's skills directory under the name `easy-datacheck`. Keep `SKILL.md`, `scripts/`, and `references/` together. The wheel installs the CLI, not the skill.
+
 The bundled CLI runs directly; no pip install or build step is needed. From this repository in PowerShell, Bash, or another shell:
 
 ```powershell
@@ -39,30 +41,46 @@ Use `python3` if your system does not expose `python`. Paths are resolved indepe
 Optionally, install a global `easy-datacheck` command (the package still has zero runtime dependencies; direct script usage above is unchanged):
 
 ```bash
-pip install --no-build-isolation -e .
+python -m pip install .
 easy-datacheck doctor --json
 # or install into an isolated environment:
 pipx install .
 ```
+
+Installing from a checkout can fetch build tooling. To install offline, use `python -m pip install --no-index --no-deps /path/to/easy_datacheck-0.2.0-py3-none-any.whl` with the built wheel.
 
 ## Commands
 
 | Command | What it returns |
 | --- | --- |
 | `profile <path>` | Column types, missing values, distinct/uniqueness counts, numeric statistics (including stddev, p25/p75/p99, zero/negative counts, `outliers` IQR counts), string lengths, bottom/frequent values, value shapes, suggested roles, anomalies (including `mostly_numeric`); SQLite schema, PKs, indexes and optional table profile; log counts and time range. `--strict-privacy` hides values, numeric ranges and outliers while keeping counts |
-| `check <path>` | Validate rows against `--rules` (JSON file, max 1 MiB) or repeatable `--rule` specs (`not_null`, `unique`, `max_null_rate`, `type`, `min`, `max`, `regex`, `allowed`, `required_columns`, `min_rows`, `max_rows`); `--propose` infers a starter rule list; exits `0` on pass, `1` on rule failures, `2` on errors |
-| `pii <path>` | Detect Luhn-valid cards, IBAN (MOD-97), CN ID (MOD 11-2), email, phone, SSN and IPv4 in tabular cells or log lines; masks examples and flags PII-named columns; `--max-examples 0-5`, `--strict-privacy`, and `--fail-on-pii` (exit `1` when PII is found) |
+| `check <path>` | Validate rows against `--rules` (JSON file, max 1 MiB) or repeatable `--rule` specs (`not_null`, `unique`, `max_null_rate`, `type`, `min`, `max`, `regex`, `allowed`, `required_columns`, `min_rows`, `max_rows`); `--propose` infers a starter rule list (key-shaped column names only for `unique`; bounds omitted when the scan is truncated); exits `0` on pass, `1` on rule failures, `2` on errors (a rule naming a column the input lacks is `invalid_rule` and lists the available columns) |
+| `pii <path>` | Detect Luhn-valid cards, IBAN (MOD-97), CN ID (MOD 11-2), email, phone, SSN and IPv4 in tabular cells or log lines; masks examples and flags PII-named columns (including qualified names such as `user_email` or `address_line_1`); `--max-examples 0-5`, `--strict-privacy`, and `--fail-on-pii` (exit `1` when PII is found) |
 | `query <path>` | Read-only SELECT/WITH/EXPLAIN results from SQLite or an in-memory `data` table; parameterized convenience filters (`=`, `!=`, `>`, `>=`, `<`, `<=`, `~`, `!~`) and aggregation (`count`, `sum/avg/min/max/count:col`, `count_distinct:col`); `--select` supports `!exclusions` and `*`/`?` globs; `--also` mounts `data_2`, `data_3`, ... for cross-file JOINs (requires `--sql`); `--delimiter` overrides CSV/TSV separators; optional `--engine auto|sqlite|duckdb` |
-| `diff <left> <right>` | Schema/row-count/type/null-rate drift between two datasets; optional `--key` row delta with redacted previews (at most 20 changed columns per row, `changed_columns_truncated` when capped); `--trim`, `--ignore-case`, `--float-tol` relax value comparisons; `--delimiter-left`/`--delimiter-right` set input separators; `--ignore-columns` (names or `fnmatch` globs) excludes columns from keyed comparisons and drift; `--drift` computes PSI/category drift, `--fail-on-drift` (any/moderate/major) exits `1` at or above the threshold |
+| `diff <left> <right>` | Schema/row-count/type/null-rate drift between two datasets; optional `--key` row delta with redacted previews (at most 20 changed columns per row, `changed_columns_truncated` when capped); `--trim`, `--ignore-case`, `--float-tol` relax value comparisons; `--delimiter-left`/`--delimiter-right` set input separators; `--ignore-columns` (names or `fnmatch` globs) excludes columns from keyed comparisons and drift; `--drift` computes PSI/category drift (columns with fewer than 100 values on either side are flagged `insufficient_sample` instead of escalating), `--fail-on-drift` (any/moderate/major) exits `1` at or above the threshold; keyed rows spill to a temporary SQLite file past 64 MiB instead of failing (`key_store: memory|disk`) |
 | `sample <path>` | Streaming head, ring-buffer tail, seeded reservoir random, or equal-allocation stratified samples |
 | `logs <path>` | Severity breakdown and normalized Python/Node/Java/Go stack clusters, including Go slash/CLF timestamps and single-line JSON logs; `logs -` reads bounded stdin, access-log status codes map to severity, `first_error`/Java `root_cause` summarize failures, `--trace` adds a cross-severity timeline, `--also` scans rotated shards; secrets redacted by default |
 | `doctor` | Runtime health |
 
-Inputs: CSV, TSV, JSONL/NDJSON, JSON arrays/objects, SQLite/DB, LOG/TXT, XLSX, and Parquet, including `.gz` variants (`.parquet` requires the optional `duckdb` package). `--delimiter` overrides CSV/TSV separators with one character, `tab` or `\t` (`diff` uses `--delimiter-left`/`--delimiter-right`). XLSX is read with a stdlib-only ZIP/XML reader and a 64 MiB decompressed XML entry cap; use `--sheet` (or `--sheet-left`/`--sheet-right` for `diff`) to choose a worksheet. Text encoding detection probes the first 64 KiB for UTF-8 BOM, UTF-16 BOM or GB18030 (including GBK). Later decoding failures are reported explicitly. Nested JSON values are rendered as JSON text; scalar array/JSONL elements use a `value` column.
+Inputs: CSV, TSV, JSONL/NDJSON, JSON arrays/objects, SQLite/DB, LOG/TXT, XLSX, and Parquet, including `.gz` variants (`.parquet` requires the optional `duckdb` package). `--delimiter` overrides CSV/TSV separators with one character, `tab` or `\t` (`diff` uses `--delimiter-left`/`--delimiter-right`). XLSX is read with a stdlib-only ZIP/XML reader and a 64 MiB decompressed XML entry cap; use `--sheet` (or `--sheet-left`/`--sheet-right` for `diff`) to choose a worksheet; spreadsheet error cells (`#DIV/0!`, `#N/A`) are read as null and counted in `error_cells`. Text encoding detection probes the first 64 KiB for UTF-8 BOM, UTF-16 BOM or GB18030 (including GBK). Later decoding failures are reported explicitly. Nested JSON values are rendered as JSON text; scalar array/JSONL elements use a `value` column.
+
+## CI gates
+
+Use `--require-complete` so `check`, `pii`, and `diff` cannot pass on a partial scan. It also rejects malformed input, clipped input cells, spreadsheet errors, ambiguous keys in keyed diffs, and insufficient or approximate drift when drift is requested. Read `coverage_complete` and `coverage_issues` to distinguish incomplete coverage from a failed rule or a finding.
+
+```powershell
+python -B scripts/easy-datacheck.py check orders.xlsx --rule "not_null:id" --rule "unique_raw:id" --require-complete --json
+python -B scripts/easy-datacheck.py pii customers.csv --fail-on-pii --require-complete --json
+python -B scripts/easy-datacheck.py diff previous.csv current.csv --key id --strict-privacy --require-complete --json
+```
+
+Keyed diffs preserve the original key type and text (`001` and `1` are distinct), and exclude missing or duplicate keys from the row-level comparison. High-cardinality categorical drift uses shared hash buckets and reports when the result is approximate. PII scanning recognizes common Chinese headers such as `客户姓名` and `家庭住址`, but a clear scan is not a guarantee of anonymity. See [COMMANDS.md](references/COMMANDS.md#complete-results-for-automation) for the exit codes.
+
+Use `unique_raw` for the same literal key semantics in `check`; `unique` still compares normalized values. For shared CI reports, `diff --strict-privacy` keeps the comparison counts and schema but suppresses key, row and category values. It cannot be combined with `--float-tol`.
 
 ## Bounded and read-only
 
-Every result is UTF-8 JSON; `--json` makes this contract explicit. Errors also produce JSON with `ok:false`, diagnostics on stderr, and exit status 2. Help exits 0. `check` additionally exits `1` when at least one rule fails: stdout keeps `ok:true` and `passed:false` with per-rule evidence, and stderr stays empty. `pii --fail-on-pii` and `diff --fail-on-drift` follow the same convention: exit `1` on findings/drift, `ok:true` on stdout, empty stderr. Sources are never edited. Queries are protected by a SQL authorizer, `PRAGMA query_only = ON` and, for SQLite files, `mode=ro`.
+Every result is UTF-8 JSON; `--json` makes this contract explicit. Errors also produce JSON with `ok:false`, diagnostics on stderr, and exit status 2. Help exits 0. `check` additionally exits `1` when at least one rule fails: stdout keeps `ok:true` and `passed:false` with per-rule evidence, and stderr stays empty. A rule naming a column the input does not contain is `invalid_rule` (exit 2, `ok:false`) rather than a failed rule; the message lists the available columns (truncated after 20). When `--max-scan-rows` truncates the scan before a JSONL/JSON key appears, that rule is not rejected: `unverified_columns` and `warnings` report it and the rule fails as a data violation (exit 1). `pii --fail-on-pii` and `diff --fail-on-drift` follow the same convention: exit `1` on findings/drift, `ok:true` on stdout, empty stderr. Sources are never edited. Queries are protected by a SQL authorizer, `PRAGMA query_only = ON` and, for SQLite files, `mode=ro`.
 
 Defaults: 20,000 output characters, 200 characters per string, 50 returned query rows/schema entries, 100,000 profiled rows and 100,000 imported query rows. `--max-chars` caps the entire JSON response including its newline; the serializer always keeps it valid. Check truncation and approximation flags before drawing conclusions. Quantiles use a bounded reservoir above 4,096 numeric values; distinct counts cap at 2,048 values. More limits and exact semantics are in [COMMANDS.md](references/COMMANDS.md).
 
@@ -84,4 +102,4 @@ In an `easy` ecosystem checkout with the sibling verifier available:
 node ../scripts/verify-ecosystem.mjs --skill .
 ```
 
-CI runs the offline suite on Windows, macOS and Ubuntu with Python 3.9 and 3.11. No network, API credentials, database service or third-party Python packages are used by the tests. The source distribution is a standalone skill directory; the optional pip/pipx entrypoint is only a convenience wrapper. License: [MIT](LICENSE).
+CI runs the standard-library suite on Windows, macOS and Ubuntu with Python 3.9 and 3.11. The suite needs no network, credentials or database service; build smoke tests and the optional DuckDB job are separate. The source archive contains the standalone skill, and the wheel supplies the same CLI. See [release verification](references/RELEASE.md). License: [MIT](LICENSE).

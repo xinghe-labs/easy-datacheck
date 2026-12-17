@@ -420,6 +420,9 @@ def _xlsx_number(text):
     return number if math.isfinite(number) else text
 
 
+_XLSX_ERROR = object()
+
+
 def _xlsx_cell_value(cell, shared):
     kind = (_xlsx_attribute(cell, "t") or "n").lower()
     if kind == "inlinestr":
@@ -447,7 +450,7 @@ def _xlsx_cell_value(cell, shared):
             return False
         return None
     if kind == "e":
-        return None
+        return _XLSX_ERROR
     if kind == "d":
         return value
     if value is None:
@@ -458,19 +461,24 @@ def _xlsx_cell_value(cell, shared):
 def _xlsx_row_values(row, shared):
     values = []
     next_index = 0
+    error_count = 0
     for cell in row:
         if _xlsx_local(cell.tag) != "c":
             continue
         index = _xlsx_column_index(_xlsx_attribute(cell, "r"))
-        if index is not None and index >= MAX_COLUMNS:
-            raise DataError("resource_limit", "Input exceeds the 256-column limit.")
-        if index is None or index < 0:
+        if index is None:
             index = next_index
+        if index >= MAX_COLUMNS:
+            raise DataError("resource_limit", "Input exceeds the 256-column limit.")
         next_index = index + 1
         while len(values) <= index:
             values.append(None)
-        values[index] = _xlsx_cell_value(cell, shared)
-    return values
+        value = _xlsx_cell_value(cell, shared)
+        if value is _XLSX_ERROR:
+            error_count += 1
+            value = None
+        values[index] = value
+    return values, error_count
 
 
 def _xlsx_has_content(values):
@@ -491,9 +499,9 @@ def _xlsx_rows(archive, path, shared):
         for event, element in ET.iterparse(reader, events=("end",)):
             if _xlsx_local(element.tag) != "row":
                 continue
-            values = _xlsx_row_values(element, shared)
+            values, error_count = _xlsx_row_values(element, shared)
             element.clear()
-            yield values
+            yield values, error_count
     except DataError:
         raise
     except (ET.ParseError, LookupError, ValueError) as exc:
@@ -529,6 +537,7 @@ class DataSource:
         self.malformed_rows = 0
         self.warnings = []
         self.cells_truncated = 0
+        self.error_cells = 0
 
     def open_binary(self):
         if self._stdin_bytes is not None:
@@ -552,6 +561,7 @@ class DataSource:
         if self.format == "xlsx":
             result["sheet"] = self.sheet
             result["sheets"] = self.sheets
+            result["error_cells"] = self.error_cells
         return result
 
     def warn(self, message):
@@ -597,13 +607,24 @@ class DataSource:
                     paths = dict(worksheets)
                     shared = _xlsx_shared_strings(archive)
                     header = None
-                    for values in _xlsx_rows(archive, paths[self.sheet], shared):
-                        if not _xlsx_has_content(values):
+                    errors = 0
+                    for values, row_errors in _xlsx_rows(archive, paths[self.sheet], shared):
+                        if row_errors:
+                            errors += row_errors
+                            self.error_cells = max(self.error_cells, errors)
+                            self.warn("Spreadsheet error cells (e.g. #DIV/0!, #N/A) are treated as"
+                                      " null; error_cells counts them.")
+                        if not (header is not None and row_errors) and not _xlsx_has_content(values):
                             continue
                         if header is None:
                             self.apply_headers(values, "XLSX")
                             header = len(self.columns)
                             continue
+                        extra_cells = sum(_xlsx_has_content((value,)) for value in values[header:])
+                        if extra_cells:
+                            self.cells_truncated += extra_cells
+                            self.warn("Non-empty XLSX cells beyond the header width were omitted;"
+                                      " cells_truncated counts them.")
                         row = list(values[:header]) + [None] * max(0, header - len(values))
                         yield self.normalize(dict(zip(self.columns, row)))
                 except DataError:

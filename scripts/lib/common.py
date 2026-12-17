@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import math
 import re
@@ -11,6 +12,8 @@ MAX_FIELD = 1024 * 1024
 MAX_COLUMNS = 256
 DEFAULT_CHARS = 20000
 DEFAULT_CELL = 200
+VERDICT_FIELDS = ("passed", "has_pii", "drift_detected", "coverage_complete", "coverage_issues",
+                  "key_comparison_complete", "drift_severity")
 SECRET_NAME = re.compile(
     r"(?i)(?:.*[-_])?(?:api[-_]?key|(?:access|secret|private|signing|auth)[-_]?key|password|passwd|pwd|token|secret|authorization)"
 )
@@ -29,6 +32,35 @@ CLF_RE = re.compile(r"(\d{2})/([A-Za-z]{3})/(\d{4}):(\d{2}):(\d{2}):(\d{2}) ([+-
 
 def is_secret_name(name):
     return bool(SECRET_NAME.fullmatch(name) and not NON_SECRET_TOKEN.fullmatch(name))
+
+
+def is_missing_key(value):
+    return (value is None or isinstance(value, str) and not value.strip()
+            or isinstance(value, float) and not math.isfinite(value))
+
+
+def value_digest(value, *, trim=False, ignore_case=False, hash_key=None):
+    if isinstance(value, bytes):
+        normalized = {"bytes": value.hex()}
+    elif isinstance(value, str):
+        normalized = value.strip() if trim else value
+        if ignore_case:
+            normalized = normalized.lower()
+    elif isinstance(value, float) and not math.isfinite(value):
+        normalized = None
+    else:
+        normalized = value
+    encoded = json.dumps(normalized, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    if hash_key is not None:
+        return hashlib.blake2b(encoded, key=hash_key, digest_size=16).digest()
+    return hashlib.sha256(encoded).digest()[:16]
+
+
+def incomplete_input_reasons(sources, truncated):
+    reasons = ["scan_truncated"] if truncated else []
+    reasons.extend(field for field in ("malformed_rows", "cells_truncated", "error_cells", "oversized_lines")
+                   if any(source.get(field) for source in sources))
+    return reasons
 
 
 class DataError(Exception):
@@ -186,10 +218,50 @@ def sanitize(value, cell_chars, secrets=True):
     return value
 
 
+def _fallback(identity, max_chars, verdict):
+    """Smallest envelope that still tells the caller what ran and why it failed."""
+    result = {"ok": bool(identity.get("ok")), **verdict}
+    if identity.get("skill") is not None:
+        result["skill"] = identity["skill"]
+    if identity.get("command") is not None:
+        result["command"] = identity["command"]
+    result["output_truncated"] = True
+    result["message"] = "Output exceeded --max-chars; increase the budget."
+    error = identity.get("error")
+    if isinstance(error, dict):
+        result["error"] = {"code": error.get("code") or "error"}
+        text = str(error.get("message") or "").strip()
+        if text:
+            result["error"]["message"] = text
+    def encode():
+        return json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n"
+
+    encoded = encode()
+    while len(encoded) > max_chars and result.get("error", {}).get("message"):
+        text = result["error"]["message"]
+        result["error"]["message"] = text[: len(text) // 2]
+        if not result["error"]["message"]:
+            result["error"].pop("message", None)
+        encoded = encode()
+    if verdict:
+        for key in ("message", "skill", "key_comparison_complete", "command", "drift_severity"):
+            if len(encoded) <= max_chars:
+                break
+            result.pop(key, None)
+            encoded = encode()
+    return encoded
+
+
 def render(payload, max_chars, cell_chars=DEFAULT_CELL, secrets=True):
     """Return valid JSON including its newline within the character budget."""
-    result = sanitize(payload, cell_chars, secrets)
+    verdict = {key: payload[key] for key in VERDICT_FIELDS if key in payload}
+    display = {key: item for key, item in payload.items() if key not in verdict} if verdict else payload
+    result = sanitize(display, cell_chars, secrets)
+    result.update(verdict)
+    if isinstance(payload.get("error"), dict) and "code" in payload["error"]:
+        result["error"]["code"] = payload["error"]["code"]
     result["output_truncated"] = bool(payload.get("output_truncated")) or result != payload
+    identity = {key: result[key] for key in ("ok", "skill", "command", "error") if key in result}
 
     def encode():
         if isinstance(result.get("rows"), list):
@@ -206,6 +278,12 @@ def render(payload, max_chars, cell_chars=DEFAULT_CELL, secrets=True):
         def visit(obj):
             if isinstance(obj, dict):
                 for key, item in obj.items():
+                    if obj is result and key in verdict:
+                        continue
+                    if obj is result and key == "error":
+                        # The error envelope is the answer, not payload bulk:
+                        # halving it would drop the message the caller needs.
+                        continue
                     if isinstance(item, (dict, list)) and item:
                         candidates.append((len(json.dumps(item, ensure_ascii=False)), obj, key))
                     if isinstance(item, (dict, list)):
@@ -222,10 +300,6 @@ def render(payload, max_chars, cell_chars=DEFAULT_CELL, secrets=True):
             keep = len(container) // 2
             parent[key] = container[:keep] if isinstance(container, list) else dict(list(container.items())[:keep])
         else:
-            result = {"ok": bool(payload.get("ok")), "command": payload.get("command"),
-                      "output_truncated": True, "message": "Output exceeded --max-chars; increase the budget."}
-            if not payload.get("ok"):
-                result["error"] = {"code": payload.get("error", {}).get("code", "error")}
-            return json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n"
+            return _fallback(identity, max_chars, verdict)
         encoded = encode()
     return encoded

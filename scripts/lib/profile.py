@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import math
 import random
@@ -15,7 +16,31 @@ from .source import choose_table, readonly_database, table_names
 DISTINCT_CAP = 2048
 FREQUENCY_CAP = 256
 NUMERIC_SAMPLE = 4096
+SHORT_KEY_LIMIT = 64
 LEADING_ZERO_RE = re.compile(r"[+-]?0\d+")
+
+
+def dedup_key(kind, value):
+    """Return a hashable key for distinct/frequency counting.
+
+    Hashing every cell dominated profiling time on wide files (100k rows x 4
+    columns took ~6s), so short scalars are used as tuple keys directly and
+    only long or structured values go through a digest. The digest keeps memory
+    bounded by ``DISTINCT_CAP`` no matter how large a single cell is.
+    """
+    if kind in ("int", "bool"):
+        return (kind, value)
+    if kind == "float":
+        if value != value:  # NaN never equals itself; keep every NaN together.
+            return (kind, "nan")
+        return (kind, 0.0 if value == 0 else value)  # -0.0 and 0.0 are equal.
+    if kind in ("string", "datetime"):
+        text = value if isinstance(value, str) else str(value)
+        if len(text) <= SHORT_KEY_LIMIT:
+            return (kind, text)
+        return (kind, hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest())
+    serialized = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return (kind, hashlib.sha256(serialized.encode("utf-8", "surrogatepass")).digest())
 
 
 class ColumnStats:
@@ -28,6 +53,8 @@ class ColumnStats:
         self.distinct_capped = False
         self.frequencies = {}
         self.frequency_approximate = False
+        self.heap = []
+        self.sequence = 0
         self.numeric_count = 0
         self.zero_count = 0
         self.negative_count = 0
@@ -40,6 +67,23 @@ class ColumnStats:
         self.shapes = Counter()
         self.numbers = []
         self.rng = random.Random(42)
+
+    def _push(self, key, count):
+        """Track a (count, insertion order) entry for the eviction heap."""
+        self.sequence += 1
+        heapq.heappush(self.heap, (count, self.sequence, key))
+        if len(self.heap) > FREQUENCY_CAP * 4:
+            self.heap = [(entry[1], index, name) for index, (name, entry) in enumerate(self.frequencies.items())]
+            heapq.heapify(self.heap)
+
+    def _pop_least(self):
+        """Return the least frequent tracked key, discarding stale entries."""
+        while self.heap:
+            count, _, key = heapq.heappop(self.heap)
+            entry = self.frequencies.get(key)
+            if entry is not None and entry[1] == count:
+                return key
+        return next(iter(self.frequencies))
 
     def add(self, value):
         self.present += 1
@@ -59,21 +103,24 @@ class ColumnStats:
                 self.whitespace_issues += 1
             if kind == "int" and LEADING_ZERO_RE.fullmatch(stripped):
                 self.leading_zero_numeric += 1
-        serialized = json.dumps(value, ensure_ascii=False, sort_keys=True)
-        key = hashlib.sha256((kind + ":" + serialized).encode("utf-8")).digest()
+        key = dedup_key(kind, value)
         if key not in self.distinct:
             if len(self.distinct) < DISTINCT_CAP:
                 self.distinct.add(key)
             else:
                 self.distinct_capped = True
         if key in self.frequencies:
-            self.frequencies[key][1] += 1
+            entry = self.frequencies[key]
+            entry[1] += 1
+            self._push(key, entry[1])
         elif len(self.frequencies) < FREQUENCY_CAP:
             self.frequencies[key] = [clipped(value, 200), 1, 0]
+            self._push(key, 1)
         else:
-            least = min(self.frequencies, key=lambda item: self.frequencies[item][1])
+            least = self._pop_least()
             count = self.frequencies.pop(least)[1]
             self.frequencies[key] = [clipped(value, 200), count + 1, count]
+            self._push(key, count + 1)
             self.frequency_approximate = True
         if kind in ("int", "float"):
             self.numeric_count += 1

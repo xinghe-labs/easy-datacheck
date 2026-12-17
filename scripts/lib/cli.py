@@ -10,7 +10,7 @@ import sqlite3
 import sys
 
 from .check import check_source, propose_rules
-from .common import DEFAULT_CELL, DEFAULT_CHARS, DataError, redact, render
+from .common import DEFAULT_CELL, DEFAULT_CHARS, DataError, incomplete_input_reasons, redact, render
 from .diff import diff_sources
 from .logs import analyze_logs
 from .pii import scan_pii
@@ -19,7 +19,7 @@ from .query import query
 from .sample import sample
 from .source import DataSource
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 class Parser(argparse.ArgumentParser):
@@ -72,6 +72,11 @@ def add_format_flag(parser):
 def add_delimiter_flag(parser, dest="delimiter", flag="--delimiter"):
     parser.add_argument(flag, dest=dest, default=None,
                         help="Single-character field delimiter for CSV/TSV input; also accepts 'tab' or '\\t'")
+
+
+def require_complete_flag(parser):
+    parser.add_argument("--require-complete", action="store_true",
+                        help="Exit 1 if input coverage or comparison is incomplete; see coverage_issues")
 
 
 def parser_for_cli():
@@ -141,12 +146,15 @@ def parser_for_cli():
                       help="Compare string values case-insensitively")
     diff.add_argument("--float-tol", type=non_negative_float, default=None,
                       help="Treat numeric values within this absolute tolerance as unchanged")
+    diff.add_argument("--strict-privacy", action="store_true",
+                      help="Suppress row, key and category values; incompatible with --float-tol")
     diff.add_argument("--ignore-columns",
                       help="Comma-separated column names or fnmatch glob patterns to exclude from keyed comparisons and drift")
     diff.add_argument("--drift", action="store_true", default=False,
                       help="Compute PSI/category drift across common columns")
     diff.add_argument("--fail-on-drift", choices=("any", "moderate", "major"), default=None,
                       help="Exit 1 when overall drift severity meets the threshold; implies --drift")
+    require_complete_flag(diff)
     output_flags(diff)
     check = sub.add_parser("check", help="Validate rows against rule objects or shorthand specs")
     check.add_argument("path", help="Tabular or SQLite/XLSX path; .parquet needs optional duckdb")
@@ -154,7 +162,7 @@ def parser_for_cli():
                        help="Infer a starter JSON rule list from the dataset instead of checking rules")
     check.add_argument("--rules", help="JSON rules file (max 1 MiB) holding a rule list or {\"rules\": [...]}")
     check.add_argument("--rule", action="append", default=[],
-                       help="JSON rule object or shorthand, e.g. not_null:id, type:amount:number, regex:code:^A\\d+$; repeatable")
+                       help="JSON rule object or shorthand, e.g. not_null:id, unique_raw:id, type:amount:number; repeatable")
     check.add_argument("--table", help="SQLite table/view to validate")
     check.add_argument("--sheet", help="XLSX worksheet name (default: first worksheet)")
     check.add_argument("--max-scan-rows", type=integer_between(1, 10000000), default=100000,
@@ -163,6 +171,9 @@ def parser_for_cli():
                        help="Failing examples per rule (default: 3; 0 suppresses values)")
     check.add_argument("--strict-privacy", action="store_true", default=False,
                        help="Suppress all failing example values")
+    check.add_argument("--strict-malformed", action="store_true", default=False,
+                        help="Exit 1 on skipped malformed rows or XLSX error cells (default: report them)")
+    require_complete_flag(check)
     add_format_flag(check)
     add_delimiter_flag(check)
     output_flags(check)
@@ -178,6 +189,7 @@ def parser_for_cli():
                      help="Suppress all masked example values")
     pii.add_argument("--fail-on-pii", action="store_true", default=False,
                      help="Exit 1 when any PII is detected")
+    require_complete_flag(pii)
     add_format_flag(pii)
     add_delimiter_flag(pii)
     output_flags(pii)
@@ -201,11 +213,26 @@ def parser_for_cli():
     return parser
 
 
+def _coverage_issues(command, result):
+    sources = (result["left"], result["right"]) if command == "diff" else (result,)
+    issues = incomplete_input_reasons(sources, result.get("truncated"))
+    if command == "diff":
+        if result.get("duplicate_key_rows_left") or result.get("duplicate_key_rows_right"):
+            issues.append("duplicate_keys")
+        if result.get("missing_key_rows_left") or result.get("missing_key_rows_right"):
+            issues.append("missing_keys")
+        if result.get("drift_sample_insufficient"):
+            issues.append("drift_insufficient_sample")
+        if result.get("drift_approximate"):
+            issues.append("drift_approximate")
+    return issues
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             try:
-                stream.reconfigure(encoding="utf-8", errors="replace")
+                stream.reconfigure(encoding="utf-8", errors="replace", newline="\n")
             except (OSError, ValueError):
                 pass
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -277,8 +304,13 @@ def main(argv=None):
                 result = scan_pii(source, args)
             else:
                 result = analyze_logs(source, args)
+        issues = _coverage_issues(args.command, result) if getattr(args, "require_complete", False) else None
+        if issues is not None:
+            result.update({"coverage_complete": not issues, "coverage_issues": issues})
+            if args.command == "check" and "passed" in result:
+                result["passed"] = result["passed"] and not issues
         payload = {"ok": True, "skill": "easy-datacheck", "command": args.command, **result}
-        if args.command == "check" and not result.get("passed", True):
+        if issues or (args.command == "check" and not result.get("passed", True)):
             code = 1
         elif args.command == "pii" and args.fail_on_pii and result.get("has_pii"):
             code = 1

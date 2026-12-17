@@ -78,6 +78,26 @@ class TestLogs(CliCase):
         self.assertEqual(canonical(first), canonical(second))
         self.assertEqual(canonical("peer [::1]"), canonical("peer [2001:db8::abcd]"))
 
+    def test_same_message_with_and_without_traceback_shares_a_group(self):
+        text = ("2026-01-01T00:00:01Z ERROR payment failed\n"
+                "2026-01-01T00:00:02Z ERROR payment failed\n"
+                "Traceback (most recent call last):\n"
+                '  File "pay.py", line 12, in charge\n'
+                "ValueError: bad amount\n")
+        result, _ = self.invoke("logs", self.write("mixed-stack.log", text), "--cell-chars", "4096")
+        groups = [group for group in result["groups"] if "payment failed" in group["signature"]]
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["count"], 2)
+        self.assertIn("ValueError", groups[0]["sample"])
+
+    def test_headerless_tracebacks_key_on_their_exception(self):
+        text = ('Traceback (most recent call last):\n  File "a.py", line 1, in go\nValueError: bad\n'
+                'Traceback (most recent call last):\n  File "b.py", line 2, in go\nRuntimeError: worse\n')
+        result, _ = self.invoke("logs", self.write("two-stacks.log", text), "--cell-chars", "4096")
+        self.assertEqual(result["event_count"], 2)
+        signatures = sorted(group["signature"] for group in result["groups"])
+        self.assertEqual(signatures, ["RuntimeError: worse", "ValueError: bad"])
+
     def test_secret_redaction_default_explicit_and_opt_out(self):
         secrets = ("super-secret", "raw-token", "my-api-key", "url-password", "querysecret", "jsonsecret")
         text = ('2026-01-01T00:00:00Z ERROR auth Bearer raw-token password=super-secret api_key=my-api-key '
@@ -157,6 +177,20 @@ class TestLogs(CliCase):
         self.assertEqual(result["time_range"], {"first": "2023-11-14T22:13:20Z", "last": "2023-11-14T22:13:21Z"})
         self.assertTrue(any("ValueError: boom" in group["sample"] for group in result["groups"]))
         self.assertTrue(any("recovered" in group["sample"] for group in result["groups"]))
+
+    def test_json_group_upgrades_its_sample_to_the_first_stack(self):
+        rows = [{"level": "error", "msg": "request failed"},
+                {"level": "error", "msg": "request failed",
+                 "stack": "Traceback (most recent call last):\nValueError: token=private-value"},
+                {"level": "error", "msg": "request failed", "stack": "TypeError: later failure"}]
+        path = self.write("merged-json.log", "\n".join(json.dumps(row) for row in rows) + "\n")
+        payload, run = self.invoke("logs", path, "--cell-chars", "4096")
+        self.assertEqual(payload["matched_events"], 3)
+        self.assertEqual(len(payload["groups"]), 1)
+        self.assertEqual(payload["groups"][0]["count"], 3)
+        self.assertIn("ValueError", payload["groups"][0]["sample"])
+        self.assertNotIn("later failure", payload["groups"][0]["sample"])
+        self.assertNotIn("private-value", run.stdout)
 
     def test_json_structured_logs_are_redacted_and_do_not_break_plain_text(self):
         path = self.write("mixed.log", json.dumps({"level": "info", "msg": "token=raw-secret"}) + "\n"

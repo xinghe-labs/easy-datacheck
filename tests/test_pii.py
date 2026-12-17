@@ -107,12 +107,126 @@ class TestPii(CliCase):
         self.assertEqual(self.finding(payload, "email", "email")["count"], 1)
         self.assertNotIn("alice@example.com", run.stdout)
 
+    def test_qualified_pii_column_names_are_detected(self):
+        path = self.write("export.csv",
+                          "user_email,customer_phone_primary,billing_address,address_line_1,"
+                          "passport_no,email_verified,customer_id,company_name\n"
+                          "hidden,hidden,hidden,hidden,hidden,true,1,Acme\n")
+        payload, _ = self.run_pii(path)
+        self.assertTrue(payload["has_pii"])
+        self.assertEqual(payload["findings"], [])
+        self.assertEqual(payload["pii_columns"],
+                         ["address_line_1", "billing_address", "customer_phone_primary",
+                          "passport_no", "user_email"])
+
+    def test_compact_country_code_phone_needs_plus_or_phone_column(self):
+        path = self.write("phones.csv",
+                          "phone,order_id\n+8613700138000,\n8613800138000,8613800138000\n")
+        payload, run = self.run_pii(path)
+        self.assertEqual(payload["pii_type_counts"], {"phone": 2})
+        item = self.finding(payload, "phone", "phone")
+        self.assertEqual(item["count"], 2)
+        self.assertEqual([example["masked"] for example in item["examples"]],
+                         ["861******8000", "861******8000"])
+        self.assertEqual([item["column"] for item in payload["findings"]], ["phone"])
+        self.assertNotIn("8613700138000", run.stdout)
+        self.assertNotIn("8613800138000", run.stdout)
+
+        rows = [{"phone": 8613700138000}, {"contact": "8613700138000"},
+                {"phone": 8613700138000.0}]
+        jsonl = self.write("phones.jsonl", "".join(json.dumps(row) + "\n" for row in rows))
+        payload, _ = self.run_pii(jsonl)
+        self.assertEqual(payload["pii_type_counts"], {"phone": 2})
+        self.assertEqual(self.finding(payload, "phone", "phone")["count"], 2)
+
+    def test_compact_e164_phone_is_detected_in_plain_logs(self):
+        path = self.write("e164.log", "2026-01-01 ERROR user +8613700138000 failed\n")
+        payload, run = self.run_pii(path)
+        self.assertEqual(payload["pii_type_counts"], {"phone": 1})
+        self.assertEqual(self.finding(payload, "phone")["examples"],
+                         [{"line": 1, "masked": "861******8000"}])
+        self.assertNotIn("+8613700138000", run.stdout)
+
     def test_column_heuristic_alone_marks_pii(self):
         path = self.write("directory.csv", "full_name,phone\nAlice,not-a-number\n")
         payload, _ = self.run_pii(path)
         self.assertTrue(payload["has_pii"])
         self.assertEqual(payload["findings"], [])
         self.assertEqual(payload["pii_columns"], ["full_name", "phone"])
+
+    def test_readiness_detects_chinese_pii_headers_without_matching_cell_patterns(self):
+        path = self.write("local-pii.csv", "客户姓名,家庭住址,用户.手机号码,聯絡電話,邮箱已验证,手机号数量,公司名称,客户编号\n"
+                          "虚构甲,示例城市测试路,8613700138000,,是,1,示例公司,7\n")
+        payload, run = self.run_pii(path, "--fail-on-pii", expected=1)
+        self.assertTrue(payload["has_pii"])
+        self.assertCountEqual(payload["pii_columns"], ["客户姓名", "家庭住址", "用户.手机号码", "聯絡電話"])
+        self.assertEqual(payload["pii_type_counts"], {"phone": 1})
+        self.assertEqual(self.finding(payload, "phone", "用户.手机号码")["examples"],
+                         [{"row": 1, "masked": "861******8000"}])
+        for raw in ("虚构甲", "示例城市测试路", "8613700138000"):
+            self.assertNotIn(raw, run.stdout)
+
+        path = self.write("local-columns-only.csv", "收货人姓名,家庭住址,邮箱已验证\n虚构乙,测试路,是\n")
+        payload, _ = self.run_pii(path, "--fail-on-pii", expected=1)
+        self.assertTrue(payload["has_pii"])
+        self.assertCountEqual(payload["pii_columns"], ["收货人姓名", "家庭住址"])
+        self.assertEqual(payload["findings"], [])
+        path = self.write("passport.csv", "护照号码\n8613700138000\n")
+        payload, _ = self.run_pii(path, "--fail-on-pii", expected=1)
+        self.assertEqual(payload["pii_columns"], ["护照号码"])
+        self.assertEqual(payload["pii_type_counts"], {})
+
+    def test_readiness_pii_gate_rejects_incomplete_no_match_results(self):
+        path = self.write("limited-pii.csv", "id,note\n1,clean\n2,alice@example.org\n")
+        payload, _ = self.run_pii(path, "--fail-on-pii", "--max-scan-rows", "1")
+        self.assertFalse(payload["has_pii"])
+        payload, _ = self.run_pii(path, "--fail-on-pii", "--max-scan-rows", "1", "--require-complete", expected=1)
+        self.assertFalse(payload["has_pii"])
+        self.assertFalse(payload["coverage_complete"])
+        self.assertEqual(payload["coverage_issues"], ["scan_truncated"])
+
+        path = self.write("partial.jsonl", '{"id":1}\nnot-json\n{"id":2}\n')
+        payload, _ = self.run_pii(path, "--require-complete", expected=1)
+        self.assertEqual(payload["coverage_issues"], ["malformed_rows"])
+        path = self.write("clean.csv", "id,note\n1,clean\n")
+        payload, _ = self.run_pii(path, "--require-complete")
+        self.assertTrue(payload["coverage_complete"])
+        self.assertEqual(payload["coverage_issues"], [])
+
+    def test_readiness_pii_gate_reports_oversized_lines_and_truncated_cells(self):
+        from lib.common import MAX_FIELD, MAX_RECORD
+
+        path = self.write("oversized.log", "x" * MAX_RECORD + "\nclean\n")
+        payload, _ = self.run_pii(path, "--require-complete", expected=1)
+        self.assertEqual(payload["oversized_lines"], 1)
+        self.assertEqual(payload["coverage_issues"], ["oversized_lines"])
+        self.assertTrue(payload["warnings"])
+
+        path = self.write("long-cells.jsonl", json.dumps({"note": "x" * (MAX_FIELD + 1)}) + "\n")
+        payload, _ = self.run_pii(path, "--require-complete", expected=1)
+        self.assertEqual(payload["cells_truncated"], 1)
+        self.assertEqual(payload["coverage_issues"], ["cells_truncated"])
+
+    def test_xlsx_extra_cells_cannot_pass_the_complete_coverage_gate(self):
+        from test_formats import xlsx_bytes
+
+        header = '<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c></row>'
+        row = ('<row r="2"><c r="A2"><v>1</v></c>'
+               '<c r="B2" t="inlineStr"><is><t>alice@example.org</t></is></c></row>')
+        path = self.write("extra-cells.xlsx", xlsx_bytes((("Sheet1", header + row),)))
+        payload, _ = self.run_pii(path, "--fail-on-pii", "--require-complete", expected=1)
+        self.assertFalse(payload["has_pii"])
+        self.assertFalse(payload["coverage_complete"])
+        self.assertEqual(payload["coverage_issues"], ["cells_truncated"])
+        self.assertEqual(payload["cells_truncated"], 1)
+        self.assertIn("beyond the header width", payload["warnings"][0])
+
+        blank = ('<row r="2"><c r="A2"><v>1</v></c>'
+                 '<c r="B2" t="inlineStr"><is><t> </t></is></c><c r="C2"/></row>')
+        path = self.write("formatted-cells.xlsx", xlsx_bytes((("Sheet1", header + blank),)))
+        payload, _ = self.run_pii(path, "--fail-on-pii", "--require-complete")
+        self.assertTrue(payload["coverage_complete"])
+        self.assertEqual(payload["cells_truncated"], 0)
 
     def test_plain_log_and_stdin_scanning(self):
         path = self.write("app.log",

@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from contextlib import closing
 
 from .source import bounded_lines
 
 MAX_FINDINGS = 1000
 
-PII_COLUMN_NAMES = frozenset((
+PHONE_COLUMN_NAMES = frozenset(("phone", "phone_number", "mobile", "mobile_number", "telephone",
+                                "telephone_number", "cell_phone", "cell_phone_number"))
+PII_COLUMN_NAMES = PHONE_COLUMN_NAMES | frozenset((
     "full_name", "first_name", "last_name", "middle_name",
-    "phone", "phone_number", "mobile", "mobile_number", "telephone", "cell_phone",
     "email", "email_address", "e_mail",
     "address", "street", "street_address", "mailing_address", "home_address", "postal_address",
     "birth_date", "birthdate", "dob", "date_of_birth",
@@ -20,6 +22,38 @@ PII_COLUMN_NAMES = frozenset((
     "credit_card", "credit_card_number", "card_number", "pan",
     "iban", "bank_account", "bank_account_number", "account_number",
     "tax_id", "driver_license", "license_number", "ip_address",
+))
+
+ZH_PHONE_COLUMN_NAMES = frozenset((
+    "手机", "手机号", "手机号码", "手機", "手機號", "手機號碼", "电话", "电话号码", "電話", "電話號碼",
+    "座机", "座机号码", "座機", "座機號碼", "联系电话", "联络电话", "聯繫電話", "聯絡電話",
+))
+PHONE_COLUMN_ALIASES = PHONE_COLUMN_NAMES | ZH_PHONE_COLUMN_NAMES
+ZH_PII_COLUMN_NAMES = ZH_PHONE_COLUMN_NAMES | frozenset((
+    "姓名", "全名", "姓氏", "名字", "真实姓名", "真實姓名", "住址", "地址", "居住地", "通讯地址", "通訊地址",
+    "电子邮件", "電子郵件", "电邮", "電郵", "邮箱", "郵箱", "电子邮箱", "電子郵箱", "電子信箱", "邮件地址", "郵件地址",
+    "身份证", "身份证号", "身份证号码", "身份證", "身份證號碼", "身分證", "身分證號碼",
+    "护照", "护照号", "护照号码", "護照", "護照號碼", "生日", "出生日期", "出生年月日",
+    "银行账号", "銀行帳號", "银行卡号", "銀行卡號", "信用卡号", "信用卡號", "ip地址", "ip位址",
+))
+ZH_PII_COLUMN_PREFIXES = tuple(sorted((
+    "用户", "用戶", "客户", "客戶", "联系", "聯繫", "联络", "聯絡", "联系人", "聯絡人", "聯繫人", "个人", "個人",
+    "家庭", "住宅", "常住", "户籍", "戶籍", "员工", "員工", "会员", "會員", "买家", "買家", "卖家", "賣家",
+    "本人", "紧急", "緊急", "收货", "收貨", "收货人", "收貨人", "收件人", "发货人", "發貨人", "寄件人", "备用", "備用",
+), key=len, reverse=True))
+
+PII_COLUMN_PREFIXES = frozenset((
+    "user", "customer", "buyer", "seller", "contact", "billing", "shipping",
+    "primary", "secondary", "backup", "work", "home", "personal", "business",
+    "account", "owner", "recipient", "payer", "employee", "member", "client",
+    "vendor", "supplier", "mobile", "cell", "office", "alternate", "alt",
+    "other", "emergency", "registered",
+))
+
+PII_COLUMN_SUFFIXES = frozenset((
+    "primary", "secondary", "backup", "work", "home", "personal", "business",
+    "office", "mobile", "cell", "alt", "other", "line", "lines", "no", "num",
+    "number", "text", "value", "info", "date",
 ))
 
 CARD_RE = re.compile(r"\b(?:\d[ -]?){12,18}\d\b")
@@ -34,20 +68,49 @@ PHONE_INTL_RE = re.compile(
     r"(?<!\d)(?:\+\d{1,3}[-.\s]?)?(?:\(\d{2,4}\)[-.\s]?|\d{3}[-.\s])\d{3,4}[-.\s]\d{4}(?!\d)")
 IPV4_RE = re.compile(
     r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b")
+PHONE_E164_RE = re.compile(r"(?<![\d+])\+\d{8,15}(?!\d)")
+PHONE_SEPARATORS_RE = re.compile(r"[\s().\-]")
+CN_MOBILE_RE = re.compile(r"1[3-9]\d{9}")
+WHOLE_FLOAT_RE = re.compile(r"\d+\.0+")
 
 CN_ID_WEIGHTS = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
 CN_ID_CHECK = "10X98765432"
 
 
 def _normalize_column(name):
-    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(name))
+    text = unicodedata.normalize("NFKC", str(name))
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", text)
     text = text.strip().lower()
-    text = re.sub(r"[\s\-]+", "_", text)
-    return re.sub(r"_+", "_", text).strip("_")
+    return re.sub(r"[\s_.-]+", "_", text).strip("_")
+
+
+def _column_alias(name):
+    text = _normalize_column(name)
+    if text in PII_COLUMN_NAMES:
+        return text
+    tokens = text.split("_")
+    while tokens and (tokens[0] in PII_COLUMN_PREFIXES or tokens[0].isdigit()):
+        tokens.pop(0)
+    while tokens:
+        candidate = "_".join(tokens)
+        if candidate in PII_COLUMN_NAMES:
+            return candidate
+        if tokens[-1] not in PII_COLUMN_SUFFIXES and not tokens[-1].isdigit():
+            break
+        tokens.pop()
+    localized = "".join(tokens)
+    while localized:
+        if localized in ZH_PII_COLUMN_NAMES:
+            return localized
+        prefix = next((prefix for prefix in ZH_PII_COLUMN_PREFIXES if localized.startswith(prefix)), None)
+        if prefix is None:
+            break
+        localized = localized[len(prefix):]
+    return None
 
 
 def is_pii_column(name):
-    return _normalize_column(name) in PII_COLUMN_NAMES
+    return _column_alias(name) is not None
 
 
 def _luhn_valid(digits):
@@ -147,12 +210,32 @@ def _detect(text):
         raw = match.group()
         if _luhn_valid(raw) and not _cn_id_valid(raw):
             take(match.start(), match.end(), "credit_card", raw)
-    for pattern in (PHONE_CN_RE, PHONE_INTL_RE):
+    for pattern in (PHONE_CN_RE, PHONE_E164_RE, PHONE_INTL_RE):
         for match in pattern.finditer(text):
             take(match.start(), match.end(), "phone", match.group())
     for match in IPV4_RE.finditer(text):
         take(match.start(), match.end(), "ipv4", match.group())
     return matches
+
+
+def _plausible_phone(value):
+    """True when a phone-named column holds something that looks like a phone number.
+
+    The regex detectors need separators or a leading ``+``; exported spreadsheets
+    often store ``8613700138000`` as a plain integer, so a phone-named column is
+    trusted for the compact country-code form while other columns are not.
+    """
+    text = "" if value is None else str(value).strip()
+    if WHOLE_FLOAT_RE.fullmatch(text):
+        text = text.split(".")[0]
+    text = PHONE_SEPARATORS_RE.sub("", text)
+    plus = text.startswith("+")
+    digits = text.lstrip("+")
+    if not digits.isdigit() or not 7 <= len(digits) <= 15:
+        return False
+    if plus or CN_MOBILE_RE.fullmatch(digits):
+        return True
+    return len(digits) == 13 and digits.startswith("86") and CN_MOBILE_RE.fullmatch(digits[2:]) is not None
 
 
 def _record(findings, type_counts, column, pii_type, index, raw, max_examples, suppressed):
@@ -177,8 +260,9 @@ def scan_pii(source, args):
     suppressed = strict_privacy or max_examples == 0
     findings = {}
     type_counts = {}
-    columns = set()
+    columns = {}
     scanned = 0
+    oversized_lines = 0
     truncated = False
     if source.format == "log":
         with source.open_text() as stream:
@@ -188,6 +272,7 @@ def scan_pii(source, args):
                     break
                 scanned += 1
                 if line is None:
+                    oversized_lines += 1
                     continue
                 for pii_type, raw in _detect(line):
                     _record(findings, type_counts, None, pii_type, scanned, raw, max_examples, suppressed)
@@ -198,17 +283,26 @@ def scan_pii(source, args):
                     truncated = True
                     break
                 scanned += 1
-                columns.update(row.keys())
                 for name, value in row.items():
+                    if name not in columns:
+                        columns[name] = _column_alias(name)
                     if value is None:
                         continue
                     text = value if isinstance(value, str) else str(value)
                     if not text or ("@" not in text and not any(char.isdigit() for char in text)):
                         continue
-                    for pii_type, raw in _detect(text):
+                    detected = _detect(text)
+                    for pii_type, raw in detected:
                         _record(findings, type_counts, name, pii_type, scanned, raw, max_examples, suppressed)
-        columns.update(source.columns)
-    pii_columns = sorted(name for name in columns if is_pii_column(name))
+                    if (not any(pii_type == "phone" for pii_type, _ in detected)
+                            and columns[name] in PHONE_COLUMN_ALIASES and _plausible_phone(value)):
+                        _record(findings, type_counts, name, "phone", scanned, value, max_examples, suppressed)
+        for name in source.columns:
+            if name not in columns:
+                columns[name] = _column_alias(name)
+    if oversized_lines:
+        source.warn("Oversized log lines were omitted.")
+    pii_columns = sorted(name for name, alias in columns.items() if alias is not None)
     ordered = sorted(findings.values(), key=lambda item: (item["column"] or "", item["pii_type"]))
     findings_truncated = len(ordered) > MAX_FINDINGS
     return {
@@ -216,6 +310,7 @@ def scan_pii(source, args):
         "has_pii": bool(ordered or pii_columns),
         "scanned_rows": scanned,
         "truncated": truncated,
+        **({"oversized_lines": oversized_lines} if source.format == "log" else {}),
         "strict_privacy": strict_privacy,
         "pii_type_counts": {key: type_counts[key] for key in sorted(type_counts)},
         "pii_columns": pii_columns,

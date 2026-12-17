@@ -14,6 +14,8 @@
 npx skills add xinghe-labs/easy-datacheck
 ```
 
+从源码包安装技能时，将解压得到的 `easy_datacheck-<版本>` 目录以 `easy-datacheck` 为名放入智能体的技能目录，并保留 `SKILL.md`、`scripts/`、`references/` 的相对位置。wheel 只安装命令行工具，不安装技能。
+
 在仓库目录执行以下命令；不需要 pip 安装或构建：
 
 ```powershell
@@ -41,30 +43,46 @@ Linux/macOS 可将 `python` 换成 `python3`。脚本可从任意工作目录运
 也可选装全局 `easy-datacheck` 命令（运行时仍无第三方依赖，上述直接调用方式不受影响）：
 
 ```bash
-pip install --no-build-isolation -e .
+python -m pip install .
 easy-datacheck doctor --json
 # 或安装到隔离环境：
 pipx install .
 ```
+
+从源码安装可能会下载构建工具。离线安装请使用已构建的 wheel：`python -m pip install --no-index --no-deps /path/to/easy_datacheck-0.2.0-py3-none-any.whl`。
 
 ## 选择命令
 
 | 命令 | 用途 |
 | --- | --- |
 | `profile <path>` | 推断列类型、缺失率、去重/唯一性、标准差与 p25/p75/p99、零值/负值计数、`outliers` IQR 异常计数、字符串长度、低频/高频值、值形态、建议角色和异常标记（含 `mostly_numeric`）；查看 SQLite 表/视图、主键、索引；查看日志行数和时间范围；`--strict-privacy` 隐藏值、数值范围和异常计数但保留计数 |
-| `check <path>` | 按 `--rules`（JSON 文件，最大 1 MiB）或可重复的 `--rule` 规则校验数据（`not_null`、`unique`、`max_null_rate`、`type`、`min`、`max`、`regex`、`allowed`、`required_columns`、`min_rows`、`max_rows`）；`--propose` 可从画像推断起始规则；通过退出 `0`，规则失败退出 `1`，错误退出 `2` |
-| `pii <path>` | 检测符合 Luhn 的卡号、IBAN（MOD-97）、CN 身份证（MOD 11-2）、邮箱、电话、SSN 与 IPv4（表格单元格或日志行）；示例脱敏、标记 PII 命名字段；`--max-examples 0-5`、`--strict-privacy`、`--fail-on-pii`（命中即退出 `1`） |
+| `check <path>` | 按 `--rules`（JSON 文件，最大 1 MiB）或可重复的 `--rule` 规则校验数据（`not_null`、`unique`、`max_null_rate`、`type`、`min`、`max`、`regex`、`allowed`、`required_columns`、`min_rows`、`max_rows`）；`--propose` 可从画像推断起始规则（`unique` 仅限键名形态的列，扫描被截断时不给边界规则）；通过退出 `0`，规则失败退出 `1`，错误退出 `2`（规则引用不存在的列属于 `invalid_rule`，并会列出可用列） |
+| `pii <path>` | 检测符合 Luhn 的卡号、IBAN（MOD-97）、CN 身份证（MOD 11-2）、邮箱、电话、SSN 与 IPv4（表格单元格或日志行）；示例脱敏、标记 PII 命名字段（含 `user_email`、`address_line_1` 等带前后缀的列名）；`--max-examples 0-5`、`--strict-privacy`、`--fail-on-pii`（命中即退出 `1`） |
 | `query <path>` | 执行只读 SELECT/WITH/EXPLAIN，或用筛选（`=`、`!=`、`>`、`>=`、`<`、`<=`、`~`、`!~`）、分组和聚合（`count`、`sum/avg/min/max/count:col`、`count_distinct:col`）参数查询；`--select` 支持 `!排除` 与 `*`/`?` 通配；`--also` 将额外数据挂载为 `data_2`、`data_3` 以跨文件 JOIN（需配合 `--sql`）；`--delimiter` 覆盖 CSV/TSV 分隔符；可选 `--engine auto|sqlite|duckdb` |
-| `diff <left> <right>` | 对比两份本地数据集的行列增减、类型变化、空值率漂移与按 `--key` 的行级变更预览（每行最多 20 个变更列，超出时 `changed_columns_truncated`）；`--trim`、`--ignore-case`、`--float-tol` 放宽值比较；`--delimiter-left`/`--delimiter-right` 指定分隔符；`--ignore-columns`（名称或 `fnmatch` 通配）从行级比较与漂移中排除列；`--drift` 计算 PSI/类别漂移，`--fail-on-drift`（any/moderate/major）在达到或超过阈值时退出 `1` |
+| `diff <left> <right>` | 对比两份本地数据集的行列增减、类型变化、空值率漂移与按 `--key` 的行级变更预览（每行最多 20 个变更列，超出时 `changed_columns_truncated`）；`--trim`、`--ignore-case`、`--float-tol` 放宽值比较；`--delimiter-left`/`--delimiter-right` 指定分隔符；`--ignore-columns`（名称或 `fnmatch` 通配）从行级比较与漂移中排除列；`--drift` 计算 PSI/类别漂移（任一侧少于 100 个值时标记 `insufficient_sample`，不升级严重度），`--fail-on-drift`（any/moderate/major）在达到或超过阈值时退出 `1`；按 `--key` 的行数据超过 64 MiB 时溢写到临时 SQLite 文件而不是失败（`key_store: memory|disk`） |
 | `sample <path>` | 首部、尾部、随机蓄水池抽样，或按列等额分层抽样 |
 | `logs <path>` | 合并 Python、Node、Java、Go 多行堆栈并聚类，支持 Go slash/CLF 时间戳与单行 JSON 日志；`logs -` 读取受限 stdin，访问日志状态码映射为严重级别，`first_error`/Java `root_cause` 概括失败点，`--trace` 输出跨级别时间线，`--also` 可合并轮转分片；默认脱敏 |
 | `doctor` | 检查运行环境 |
 
-支持 CSV、TSV、JSONL/NDJSON、JSON 数组/对象、SQLite/DB、LOG/TXT、XLSX、Parquet，以及对应的 gzip 文件（Parquet 需可选 `duckdb` 包，`profile`/`sample`/`diff`/`check`/`query` 均可用）。`--delimiter` 可用单个字符、`tab` 或 `\t` 覆盖 CSV/TSV 分隔符（`diff` 用 `--delimiter-left`/`--delimiter-right`）。XLSX 使用仅标准库的 ZIP/XML 读取器，单个解压 XML 条目上限 64 MiB；用 `--sheet` 选择工作表（`diff` 用 `--sheet-left`/`--sheet-right`）。文本先检查前 64 KiB，识别 UTF-8、UTF-8 BOM、UTF-16 BOM 或 GB18030（兼容 GBK）；后续解码失败会明确报错。嵌套 JSON 值作为 JSON 文本处理，标量数组/JSONL 元素放在 `value` 列。
+支持 CSV、TSV、JSONL/NDJSON、JSON 数组/对象、SQLite/DB、LOG/TXT、XLSX、Parquet，以及对应的 gzip 文件（Parquet 需可选 `duckdb` 包，`profile`/`sample`/`diff`/`check`/`query` 均可用）。`--delimiter` 可用单个字符、`tab` 或 `\t` 覆盖 CSV/TSV 分隔符（`diff` 用 `--delimiter-left`/`--delimiter-right`）。XLSX 使用仅标准库的 ZIP/XML 读取器，单个解压 XML 条目上限 64 MiB；用 `--sheet` 选择工作表（`diff` 用 `--sheet-left`/`--sheet-right`）；表格错误单元格（`#DIV/0!`、`#N/A`）按空值读取并计入 `error_cells`。文本先检查前 64 KiB，识别 UTF-8、UTF-8 BOM、UTF-16 BOM 或 GB18030（兼容 GBK）；后续解码失败会明确报错。嵌套 JSON 值作为 JSON 文本处理，标量数组/JSONL 元素放在 `value` 列。
+
+## CI 门禁
+
+给 `check`、`pii` 或 `diff` 加上 `--require-complete`，避免扫描不完整时返回成功。扫描截断、坏行、输入单元格被裁剪、XLSX 错误单元格也会判不通过；按键对比还检查缺失键和重复键，启用漂移分析时还会检查样本不足或使用了近似计算。通过 `coverage_complete` 和 `coverage_issues` 区分覆盖不足与规则失败或命中。
+
+```powershell
+python -B scripts/easy-datacheck.py check "订单.xlsx" --rule "not_null:id" --rule "unique_raw:id" --require-complete --json
+python -B scripts/easy-datacheck.py pii "客户.csv" --fail-on-pii --require-complete --json
+python -B scripts/easy-datacheck.py diff "上期.csv" "本期.csv" --key id --strict-privacy --require-complete --json
+```
+
+按键对比保留键的原始类型和文本（如 `001` 与 `1` 不同），缺失键或重复键不参与行级匹配。高基数类别用两侧共享的哈希桶比较，并明确标记近似。PII 能识别 `客户姓名`、`家庭住址` 等常见中文列名，但零命中不等于数据已匿名化。退出码细节见 [COMMANDS.md](references/COMMANDS.md#complete-results-for-automation)。
+
+`unique_raw` 与按键对比使用同一套原值语义，旧的 `unique` 仍按归一化后的值判重。分享差异报告时，用 `diff --strict-privacy` 保留结构和统计，隐藏键、行与类别原值；它不能和 `--float-tol` 同用。
 
 ## 结果边界与安全
 
-输出始终为 UTF-8 JSON，`--json` 显式声明此约定。成功退出码为 0；失败返回 `ok:false` 和错误代码，退出码为 2，诊断写入 stderr。`check` 例外：至少一条规则失败时退出码为 `1`，stdout 仍为 `ok:true`、`passed:false` 并按规则返回证据，stderr 保持为空。`pii --fail-on-pii` 与 `diff --fail-on-drift` 同理：命中 PII 或漂移时退出 `1`，stdout 仍为 `ok:true`，stderr 为空。所有数据源保持只读。SQLite 文件使用 `mode=ro` 连接，并开启 `query_only`；额外的语句授权检查拒绝写入、附加数据库和 PRAGMA。
+输出始终为 UTF-8 JSON，`--json` 显式声明此约定。成功退出码为 0；失败返回 `ok:false` 和错误代码，退出码为 2，诊断写入 stderr。`check` 例外：至少一条规则失败时退出码为 `1`，stdout 仍为 `ok:true`、`passed:false` 并按规则返回证据，stderr 保持为空。规则引用了输入中不存在的列属于 `invalid_rule`（退出 2、`ok:false`），不算规则失败；错误信息会列出可用列（超过 20 个时截断标注）。若 `--max-scan-rows` 在 JSONL/JSON 的某个键出现之前就截断了扫描，该规则不判 `invalid_rule`，而是通过 `unverified_columns` 与 `warnings` 说明，并按数据失败退出 `1`。`pii --fail-on-pii` 与 `diff --fail-on-drift` 同理：命中 PII 或漂移时退出 `1`，stdout 仍为 `ok:true`，stderr 为空。所有数据源保持只读。SQLite 文件使用 `mode=ro` 连接，并开启 `query_only`；额外的语句授权检查拒绝写入、附加数据库和 PRAGMA。
 
 默认输出上限为 20,000 字符、单个字符串 200 字符、查询结果 50 行。`--max-chars` 限制包含换行在内的完整响应，裁剪后仍为合法 JSON。请检查 `truncated`、`output_truncated`、`row_count_is_exact` 等标志，不能把已扫描行数当成完整文件总数。
 
@@ -88,4 +106,4 @@ python -B -m unittest discover -s tests -v
 node ../scripts/verify-ecosystem.mjs --skill .
 ```
 
-CI 覆盖 Windows、macOS、Ubuntu 以及 Python 3.9/3.11。测试无需网络、账号或数据库服务。本项目按独立技能目录分发，可选的 pip/pipx 入口仅作便捷封装。许可证：[MIT](LICENSE)。
+CI 配置覆盖 Windows、macOS、Ubuntu 以及 Python 3.9/3.11。标准库测试无需网络、账号或数据库服务；打包验证与可选 DuckDB 集成测试独立运行。源码包可作为独立技能目录使用，wheel 提供同一命令入口。参见[发布验证](references/RELEASE.md)。许可证：[MIT](LICENSE)。

@@ -182,8 +182,9 @@ class TestCheck(CliCase):
                 self.assertEqual(item["examples"], [])
                 self.assertTrue(item["examples_suppressed"])
                 self.assertEqual(item["failed_rows"], 2)
-                self.assertNotIn("-5", run.stdout)
-                self.assertNotIn("-9", run.stdout)
+                rendered = json.dumps(payload["results"], ensure_ascii=False)
+                self.assertNotIn("-5", rendered)
+                self.assertNotIn("-9", rendered)
         payload, run = self.run_check(path, "--rule", "min:amount:0", "--max-examples", "1", expected=1)
         self.assertEqual(payload["results"][0]["examples"], [{"row": 1, "value": "-5"}])
         self.assertFalse(payload["results"][0]["examples_suppressed"])
@@ -234,6 +235,29 @@ class TestCheck(CliCase):
         checked, _ = self.run_check(path, "--rules", rules_file, "--strict-privacy")
         self.assertTrue(checked["passed"])
 
+    def test_propose_rules_skip_inferences_the_sample_cannot_support(self):
+        path = self.write(
+            "propose-sampled.csv",
+            "id,label,amount\n1,alpha,10\n2,beta,20\n3,gamma,30\n",
+        )
+        payload, _ = self.run_check(path, "--propose")
+        self.assertFalse(payload["truncated"])
+        self.assertTrue(payload["inference"]["sample_complete"])
+        checks = [rule["check"] for rule in payload["rules"]]
+        self.assertIn("unique", checks)  # id is a key-shaped name
+        self.assertEqual([rule["column"] for rule in payload["rules"] if rule["check"] == "unique"], ["id"])
+        self.assertTrue(any("unique was not proposed" in warning and "label" in warning
+                            for warning in payload["warnings"]))
+        sampled, _ = self.run_check(path, "--propose", "--max-scan-rows", "2")
+        self.assertTrue(sampled["truncated"])
+        self.assertFalse(sampled["inference"]["sample_complete"])
+        self.assertFalse(sampled["inference"]["bounds_from_sample"])
+        checks = [rule["check"] for rule in sampled["rules"]]
+        for skipped in ("min", "max", "allowed"):
+            self.assertNotIn(skipped, checks)
+        self.assertTrue(any("min, max and allowed rules were omitted" in warning
+                            for warning in sampled["warnings"]))
+
     def test_propose_conflicts_with_rule_options(self):
         path = self.write("data.csv", "id\n1\n")
         payload, run = self.run_check(path, "--propose", "--rule", "not_null:id", expected=2)
@@ -283,6 +307,218 @@ class TestCheck(CliCase):
         self.assertEqual(payload["error"]["code"], "file_not_found")
         payload, _ = self.run_check(path, "--rule", "not_null:id", "--max-examples", "6", expected=2)
         self.assertEqual(payload["error"]["code"], "invalid_arguments")
+
+    def test_unknown_rule_columns_exit_two(self):
+        path = self.write("unknown.csv", "id,email,age\n1,a@x.com,30\n2,b@y.com,-5\n")
+        cases = {
+            "not_null:nope": "not_null",
+            "unique:nope": "unique",
+            "max_null_rate:nope:0.5": "max_null_rate",
+            "type:nope:int": "type",
+            "min:nope:0": "min",
+            "max:nope:0": "max",
+            "regex:nope:^a": "regex",
+            "allowed:nope:a,b": "allowed",
+            '{"check":"not_null","column":"nope"}': "not_null",
+            '{"name":"unique","column":"nope"}': "unique",
+        }
+        for spec, check in cases.items():
+            with self.subTest(spec=spec):
+                payload, run = self.run_check(path, "--rule", spec, expected=2)
+                self.assertEqual(payload["error"]["code"], "invalid_rule")
+                message = payload["error"]["message"]
+                self.assertIn(check, message)
+                self.assertIn('"nope"', message)
+                self.assertIn("Available columns: id, email, age", message)
+                self.assertNotIn("results", payload)
+                self.assertNotIn("passed", payload)
+                self.assertIn("invalid_rule", run.stderr)
+
+    def test_unknown_column_in_rules_file_exit_two(self):
+        path = self.write("rules-unknown.csv", "id,email\n1,a@x.com\n")
+        rules = self.write("unknown-rules.json", json.dumps([
+            {"check": "not_null", "column": "id"},
+            {"check": "unique", "column": "missing_id"},
+        ]))
+        payload, run = self.run_check(path, "--rules", rules, expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        message = payload["error"]["message"]
+        self.assertIn("Rule 2 (unique)", message)
+        self.assertIn('"missing_id"', message)
+        self.assertIn("Available columns: id, email", message)
+        self.assertIn("invalid_rule", run.stderr)
+        payload, _ = self.run_check(path, "--rules", rules, "--rule", "not_null:id", expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        wrapped = self.write("wrapped-unknown.json", json.dumps(
+            {"rules": [{"check": "type", "column": "nope", "value": "int"}]}))
+        payload, _ = self.run_check(path, "--rules", wrapped, expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        self.assertIn('"nope"', payload["error"]["message"])
+
+    def test_known_columns_keep_rule_failure_exit_one(self):
+        path = self.write("emails.csv", "id,email,age\n1,a@x.com,30\n2,b@y.com,-5\n3,,200\n")
+        payload, run = self.run_check(path, "--rule", "not_null:email", expected=1)
+        self.assertFalse(payload["passed"])
+        self.assertEqual(payload["total_rules"], 1)
+        self.assertEqual(payload["failed_rules"], 1)
+        self.assertEqual(payload["results"][0]["column"], "email")
+        self.assertEqual(payload["results"][0]["failed_rows"], 1)
+        self.assertEqual(run.stderr, "")
+        self.assertIn('"ok":true', run.stdout)
+        payload, run = self.run_check(
+            path,
+            "--rule", "not_null:id",
+            "--rule", "type:age:int",
+            "--rule", "max:age:1000",
+            "--rule", "required_columns:id,email,age",
+        )
+        self.assertTrue(payload["passed"])
+        self.assertEqual(payload["failed_rules"], 0)
+        self.assertEqual(run.stderr, "")
+
+    def test_unknown_column_message_is_bounded(self):
+        names = ["c" + str(index) for index in range(1, 26)]
+        wide = self.write("wide.csv", ",".join(names) + "\n" + ",".join(["1"] * len(names)) + "\n")
+        payload, _ = self.run_check(wide, "--rule", "not_null:nope", expected=2)
+        message = payload["error"]["message"]
+        self.assertIn("Available columns: c1, c2,", message)
+        self.assertIn("(and 5 more columns)", message)
+        self.assertLessEqual(len(message), 190)
+        self.assertNotIn("c21", message)
+        self.assertNotIn("c25", message)
+        narrow = self.write("narrow.csv", "id,email\n1,a@x.com\n")
+        payload, _ = self.run_check(narrow, "--rule", "not_null:nope", expected=2)
+        self.assertIn("Available columns: id, email", payload["error"]["message"])
+        self.assertNotIn("more column", payload["error"]["message"])
+        header_only = self.write("header-only.csv", "id,email\n")
+        payload, _ = self.run_check(header_only, "--rule", "not_null:email")
+        self.assertTrue(payload["passed"])
+        self.assertEqual(payload["scanned_rows"], 0)
+        # An input with no columns at all cannot satisfy a column rule.
+        empty = self.write("empty.jsonl", "")
+        payload, _ = self.run_check(empty, "--rule", "not_null:id", expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        self.assertIn("Available columns: (none)", payload["error"]["message"])
+        payload, _ = self.run_check(empty, "--rule", "min_rows:0")
+        self.assertTrue(payload["passed"])
+
+    def test_multiple_unknown_columns_are_summarized(self):
+        path = self.write("multi.csv", "id\n1\n")
+        arguments = []
+        for index in range(1, 8):
+            arguments.extend(("--rule", "not_null:nope" + str(index)))
+        payload, _ = self.run_check(path, *arguments, expected=2)
+        message = payload["error"]["message"]
+        self.assertIn('Rule 1 (not_null): unknown column "nope1"', message)
+        self.assertIn('Rule 2 (not_null): unknown column "nope2"', message)
+        self.assertNotIn("nope3", message)
+        self.assertIn("5 more rule(s) reference unknown columns", message)
+        self.assertNotIn("nope6", message)
+        self.assertNotIn("nope7", message)
+        self.assertIn("Available columns: id", message)
+        self.assertLessEqual(len(message), 190)
+
+    def test_unknown_column_across_input_formats(self):
+        jsonl = self.write("rows.jsonl", '{"id":1,"email":"a@x.com"}\n{"id":2,"email":"b@y.com"}\n')
+        payload, _ = self.run_check(jsonl, "--rule", "not_null:nope", expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        self.assertIn("Available columns: id, email", payload["error"]["message"])
+        payload, _ = self.run_check(jsonl, "--rule", "not_null:email")
+        self.assertTrue(payload["passed"])
+        tsv = self.write("rows.tsv", "id\temail\n1\ta@x.com\n")
+        payload, _ = self.run_check(tsv, "--rule", "unique:nope", expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        database = self.database()
+        payload, _ = self.run_check(database, "--table", "users", "--rule", "not_null:nope", expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        self.assertIn("Available columns: id, name, score", payload["error"]["message"])
+        payload, _ = self.run_check(database, "--table", "users", "--rule", "not_null:name", expected=1)
+        self.assertEqual(payload["failed_rules"], 1)
+        orders = "".join((inline_row(1, ["id", "amount"]), inline_row(2, [1, 10.5])))
+        book = self.write("book.xlsx", xlsx_bytes((("Orders", orders),)))
+        payload, _ = self.run_check(book, "--sheet", "Orders", "--rule", "type:nope:number", expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        self.assertIn("Available columns: id, amount", payload["error"]["message"])
+        payload, _ = self.run_check(book, "--sheet", "Orders", "--rule", "type:amount:number")
+        self.assertTrue(payload["passed"])
+
+    def test_jsonl_late_column_is_not_a_rule_error(self):
+        path = self.write("sparse.jsonl", '{"id":1}\n{"id":2,"email":"b@y.com"}\n')
+        payload, _ = self.run_check(path, "--rule", "not_null:id")
+        self.assertTrue(payload["passed"])
+        payload, _ = self.run_check(path, "--rule", "not_null:email", expected=1)
+        item = payload["results"][0]
+        self.assertEqual(item["column"], "email")
+        self.assertEqual(item["failed_rows"], 1)
+        self.assertEqual(payload["scanned_rows"], 2)
+        self.assertFalse(payload["passed"])
+        array = self.write("rows.json", '[{"id":1},{"id":2,"email":"b@y.com"}]')
+        payload, _ = self.run_check(array, "--rule", "not_null:email", expected=1)
+        self.assertEqual(payload["results"][0]["column"], "email")
+        payload, _ = self.run_check(array, "--rule", "not_null:nope", expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        self.assertIn("Available columns: id, email", payload["error"]["message"])
+
+    def test_unknown_column_is_unverified_when_scan_is_truncated(self):
+        path = self.write("truncated.jsonl", '{"id":1}\n{"id":2}\n{"id":3}\n')
+        payload, _ = self.run_check(
+            path, "--rule", "not_null:nope", "--max-scan-rows", "1", expected=1)
+        self.assertTrue(payload["truncated"])
+        self.assertEqual(payload["unverified_columns"], ["nope"])
+        self.assertEqual(len(payload["warnings"]), 1)
+        self.assertIn("not observed before the scan stopped at 1 rows: nope", payload["warnings"][0])
+        self.assertIn("raise --max-scan-rows to verify", payload["warnings"][0])
+        self.assertFalse(payload["passed"])
+        self.assertEqual(payload["results"][0]["column"], "nope")
+        self.assertNotIn("error", payload)
+        payload, _ = self.run_check(path, "--rule", "not_null:nope", expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        self.assertIn("Available columns: id", payload["error"]["message"])
+        payload, _ = self.run_check(
+            path, "--rule", "not_null:id", "--max-scan-rows", "1", expected=0)
+        self.assertEqual(payload["unverified_columns"], [])
+        self.assertEqual(payload["warnings"], [])
+        self.assertTrue(payload["passed"])
+
+    def test_unverified_value_rules_fail_even_when_a_lookahead_row_has_the_column(self):
+        rows = ['{"id":1}', '{"id":2}', '{"id":3,"amount":12}']
+        inputs = (("rows.jsonl", "\n".join(rows) + "\n"), ("rows.json", "[" + ",".join(rows) + "]"))
+        rules = ("not_null:id", "unique:amount", "unique_raw:amount", "type:amount:number",
+                 "min:amount:0", "required_columns:amount")
+        rule_args = [argument for rule in rules for argument in ("--rule", rule)]
+        for name, content in inputs:
+            path = self.write(name, content)
+            for cap in ("1", "2"):
+                with self.subTest(name=name, cap=cap):
+                    payload, _ = self.run_check(path, *rule_args, "--max-scan-rows", cap, expected=1)
+                    self.assertFalse(payload["passed"])
+                    self.assertEqual(set(payload["unverified_columns"]), {"amount"})
+                    self.assertEqual(payload["failed_rules"], 5)
+                    self.assertEqual(
+                        [result["passed"] for result in payload["results"]],
+                        [True, False, False, False, False, False],
+                    )
+                    self.assertEqual(payload["results"][-1]["missing_columns"], ["amount"])
+                    self.assertEqual(payload["results"][1]["failed_rows"], 0)
+            payload, _ = self.run_check(path, *rule_args)
+            self.assertTrue(payload["passed"])
+            self.assertEqual(payload["unverified_columns"], [])
+
+    def test_unknown_column_does_not_change_aggregate_rules(self):
+        path = self.write("agg.csv", "id\n1\n2\n")
+        payload, _ = self.run_check(
+            path,
+            "--rule", "required_columns:id,nope",
+            "--rule", "min_rows:1",
+            "--rule", "max_rows:5",
+            expected=1,
+        )
+        self.assertFalse(payload["results"][0]["passed"])
+        self.assertEqual(payload["results"][0]["missing_columns"], ["nope"])
+        self.assertTrue(payload["results"][1]["passed"])
+        self.assertTrue(payload["results"][2]["passed"])
+        self.assertEqual(payload["failed_rules"], 1)
+        self.assertEqual(payload["total_rules"], 3)
 
     def test_rules_file_size_limit(self):
         path = self.write("data.csv", "id\n1\n")
@@ -391,6 +627,33 @@ class TestCheck(CliCase):
         payload, _ = self.run_check(book, "--sheet", "Missing", "--rule", "not_null:name", expected=2)
         self.assertEqual(payload["error"]["code"], "unknown_sheet")
 
+    def test_release_raw_unique_preserves_literal_ids_without_changing_typed_unique(self):
+        csv_path = self.write('key-identities.csv', 'id\n001\n1\n')
+        typed, _ = self.run_check(csv_path, '--rule', 'unique:id', expected=1)
+        self.assertEqual(typed['results'][0]['failed_rows'], 1)
+        raw, _ = self.run_check(csv_path, '--rule', 'unique_raw:id', '--require-complete')
+        self.assertTrue(raw['passed'])
+        compared, _ = self.invoke('diff', csv_path, csv_path, '--key', 'id', '--require-complete')
+        self.assertTrue(compared['key_comparison_complete'])
+
+        json_path = self.write('key-identities.jsonl', '{"id":"1"}\n{"id":1}\n{"id":true}\n{"id":" 1 "}\n')
+        rules = self.write('raw-rules.json', '[{"check":"unique_raw","column":"id"}]')
+        raw, _ = self.run_check(json_path, '--rules', rules)
+        self.assertTrue(raw['passed'])
+        compared, _ = self.invoke('diff', json_path, json_path, '--key', 'id', '--require-complete')
+        self.assertTrue(compared['key_comparison_complete'])
+
+    def test_release_raw_unique_skips_missing_but_not_literal_null_text(self):
+        path = self.write('raw-duplicates.jsonl',
+                          '{"id":null}\n{"id":"  "}\n{}\n{"id":"null"}\n{"id":"null"}\n{"id":1}\n{"id":1}\n')
+        raw, _ = self.run_check(path, '--rule', 'unique_raw:id', expected=1)
+        result = raw['results'][0]
+        self.assertEqual(result['failed_rows'], 2)
+        self.assertEqual(result['examples'], [{'row': 5, 'value': 'null'}, {'row': 7, 'value': 1}])
+        compared, _ = self.invoke('diff', path, path, '--key', 'id')
+        self.assertEqual(compared['missing_key_rows_left'], 3)
+        self.assertEqual(compared['duplicate_key_rows_left'], result['failed_rows'])
+
     def test_unique_memory_budget(self):
         from lib.check import check_source
         from lib.common import DataError
@@ -410,6 +673,79 @@ class TestCheck(CliCase):
         payload, _ = self.run_check(path, "--rule", "allowed:text:ok", "--cell-chars", "16", expected=1)
         value = payload["results"][0]["examples"][0]["value"]
         self.assertLessEqual(len(value), 16)
+
+    def test_data_integrity_reports_skipped_rows(self):
+        path = self.write("ragged.csv", "id,name\n1,alice\n2,bob,extra\n3,carol\n")
+        payload, _ = self.run_check(path, "--rule", "not_null:id")
+        self.assertTrue(payload["passed"])
+        self.assertEqual(payload["malformed_rows"], 1)
+        self.assertEqual(payload["data_integrity"]["malformed_rows"], 1)
+        self.assertFalse(payload["data_integrity"]["complete"])
+        self.assertTrue(payload["data_integrity"]["passed"])
+        self.assertFalse(payload["data_integrity"]["strict"])
+        self.assertFalse(payload["data_integrity"]["truncated"])
+        self.assertEqual(payload["total_rules"], 1)
+
+    def test_strict_malformed_fails_the_run(self):
+        path = self.write("ragged.csv", "id,name\n1,alice\n2,bob,extra\n3,carol\n")
+        payload, _ = self.run_check(path, "--rule", "not_null:id", "--strict-malformed", expected=1)
+        self.assertFalse(payload["passed"])
+        self.assertTrue(payload["data_integrity"]["strict"])
+        self.assertFalse(payload["data_integrity"]["passed"])
+        # The rule itself still passed; the failure belongs to data integrity.
+        self.assertEqual(payload["passed_rules"], 1)
+        self.assertEqual(payload["failed_rules"], 0)
+        self.assertEqual(payload["results"][0]["check"], "not_null")
+        self.assertTrue(payload["results"][0]["passed"])
+
+    def test_strict_malformed_jsonl(self):
+        path = self.write("broken.jsonl", '{"id": 1}\nnot-json\n{"id": 2}\n')
+        payload, _ = self.run_check(path, "--rule", "not_null:id")
+        self.assertEqual(payload["data_integrity"]["malformed_rows"], 1)
+        payload, _ = self.run_check(path, "--rule", "not_null:id", "--strict-malformed", expected=1)
+        self.assertFalse(payload["passed"])
+
+    def test_readiness_xlsx_error_only_rows_are_validated_and_reported(self):
+        rows = (inline_row(1, ["amount"])
+                + '<row r="2"><c r="A2" t="e"><v>#DIV/0!</v></c></row>'
+                + inline_row(3, [None]) + inline_row(4, [25]))
+        book = self.write("xlsx-errors.xlsx", xlsx_bytes((("Orders", rows),)))
+        payload, _ = self.run_check(book, "--rule", "not_null:amount", expected=1)
+        self.assertEqual(payload["scanned_rows"], 2)
+        self.assertEqual(payload["error_cells"], 1)
+        self.assertEqual(payload["results"][0]["failed_rows"], 1)
+        self.assertEqual(payload["results"][0]["examples"], [{"row": 1, "value": None}])
+        self.assertTrue(any("error_cells" in warning for warning in payload["warnings"]))
+
+        payload, _ = self.run_check(book, "--rule", "min_rows:1", "--strict-malformed", expected=1)
+        self.assertFalse(payload["passed"])
+        self.assertEqual(payload["passed_rules"], 1)
+        self.assertEqual(payload["data_integrity"]["error_cells"], 1)
+        self.assertFalse(payload["data_integrity"]["complete"])
+
+        payload, _ = self.run_check(book, "--rule", "min_rows:1", "--require-complete", expected=1)
+        self.assertEqual(payload["coverage_issues"], ["error_cells"])
+        payload, _ = self.run_check(book, "--propose")
+        self.assertTrue(any("error_cells" in warning for warning in payload["warnings"]))
+
+    def test_readiness_check_gate_rejects_a_partial_pass(self):
+        path = self.write("limited.csv", "id,note\n1,ok\n,missing\n")
+        payload, _ = self.run_check(path, "--rule", "not_null:id", "--max-scan-rows", "1")
+        self.assertTrue(payload["passed"])
+        self.assertTrue(payload["truncated"])
+        payload, _ = self.run_check(path, "--rule", "not_null:id", "--max-scan-rows", "1",
+                                    "--require-complete", expected=1)
+        self.assertFalse(payload["passed"])
+        self.assertFalse(payload["coverage_complete"])
+        self.assertEqual(payload["coverage_issues"], ["scan_truncated"])
+        self.assertEqual(payload["failed_rules"], 0)
+        payload, run = self.run_check(path, "--rule", "not_null:id", "--max-scan-rows", "1",
+                                      "--require-complete", "--max-chars", "256", expected=1)
+        self.assertLessEqual(len(run.stdout), 256)
+        self.assertTrue(payload["output_truncated"])
+        self.assertFalse(payload["passed"])
+        self.assertFalse(payload["coverage_complete"])
+        self.assertEqual(payload["coverage_issues"], ["scan_truncated"])
 
 
 if __name__ == "__main__":

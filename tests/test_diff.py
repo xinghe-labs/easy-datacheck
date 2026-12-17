@@ -62,6 +62,67 @@ class TestDiff(CliCase):
         self.assertEqual(result['rows_changed'][0]['left']['v'], 'b')
         self.assertEqual(result['rows_changed'][0]['right']['v'], 'B')
 
+    def test_readiness_key_identity_preserves_literal_text_and_types(self):
+        left = self.write('key-left.csv', 'id,v\n001,same\n1,old\ntrue,left\nTRUE,right\nnull,valid\n')
+        right = self.write('key-right.csv', 'id,v\n001,same\n1,new\ntrue,left\nTRUE,right\nnull,valid\n')
+        result, _ = self.run_diff(left, right, '--key', 'id', '--trim', '--ignore-case')
+        self.assertEqual(result['rows_changed_count'], 1)
+        self.assertEqual(result['rows_changed'][0]['key'], '1')
+        self.assertEqual(result['duplicate_key_rows_left'], 0)
+        self.assertEqual(result['duplicate_key_rows_right'], 0)
+        self.assertEqual(result['missing_key_rows_left'], 0)
+        self.assertTrue(result['key_comparison_complete'])
+
+        typed_left = self.write('typed-left.jsonl', '{"id":1,"v":"unchanged"}\n{"id":"1","v":"before"}\n')
+        typed_right = self.write('typed-right.jsonl', '{"id":"1","v":"after"}\n{"id":1,"v":"unchanged"}\n')
+        result, _ = self.run_diff(typed_left, typed_right, '--key', 'id', '--require-complete')
+        self.assertTrue(result['coverage_complete'])
+        self.assertEqual(result['rows_changed_count'], 1)
+        self.assertEqual(result['rows_changed'][0]['key'], '1')
+
+    def test_readiness_duplicate_and_missing_keys_are_excluded_in_memory_and_on_disk(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from lib.diff import diff_sources
+        from lib.source import DataSource
+
+        left = self.write('ambiguous-left.csv', 'id,v\namb,a\namb,b\nleft-dup,c\nleft-dup,d\n ,blank\n'
+                          'keep,old\nleft-one,a\nleft-two,b\n')
+        right = self.write('ambiguous-right.csv', 'id,v\namb,e\nright-dup,f\nright-dup,g\n,blank\n'
+                           'keep,new\nright-one,a\nright-two,b\n')
+        args = SimpleNamespace(table_left=None, table_right=None, key='id', max_scan_rows=100,
+                               limit=1, cell_chars=200)
+        for expected_store, budget in (('memory', 64 * 1024 * 1024), ('disk', 1), ('disk', 700)):
+            with self.subTest(budget=budget), patch('lib.diff.DIFF_BYTES', budget):
+                result = diff_sources(DataSource(left), DataSource(right), args)
+                self.assertEqual(result['key_store'], expected_store)
+                self.assertEqual(result['duplicate_key_rows_left'], 2)
+                self.assertEqual(result['duplicate_key_rows_right'], 1)
+                self.assertEqual(result['missing_key_rows_left'], 1)
+                self.assertEqual(result['missing_key_rows_right'], 1)
+                self.assertFalse(result['key_comparison_complete'])
+                self.assertEqual(result['keys_added_count'], 2)
+                self.assertEqual(result['keys_removed_count'], 2)
+                self.assertEqual(result['keys_added'], ['right-one'])
+                self.assertEqual(result['keys_removed'], ['left-one'])
+                self.assertEqual(result['rows_changed_count'], 1)
+                self.assertEqual(result['rows_changed'][0]['key'], 'keep')
+
+        result, _ = self.run_diff(left, right, '--key', 'id', '--require-complete', expected=1)
+        self.assertFalse(result['coverage_complete'])
+        self.assertCountEqual(result['coverage_issues'], ['duplicate_keys', 'missing_keys'])
+
+    def test_readiness_secret_key_previews_are_redacted(self):
+        left = self.write('private-left.csv', 'token,v\nsample-removed,a\nsample-shared,b\n')
+        right = self.write('private-right.csv', 'token,v\nsample-added,a\nsample-shared,c\n')
+        result, run = self.run_diff(left, right, '--key', 'token')
+        self.assertEqual(result['keys_added'], ['[REDACTED]'])
+        self.assertEqual(result['keys_removed'], ['[REDACTED]'])
+        self.assertEqual(result['rows_changed'][0]['key'], '[REDACTED]')
+        for secret in ('sample-removed', 'sample-shared', 'sample-added'):
+            self.assertNotIn(secret, run.stdout)
+
     def test_changed_columns_are_capped_with_truncation_flag(self):
         names = ['id'] + ['c' + str(index) for index in range(21)]
         left = self.write('l_wide.csv', ','.join(names) + '\n1,' + ','.join(['a'] * 21) + '\n')
@@ -181,11 +242,12 @@ class TestDiff(CliCase):
 
     def test_drift_numeric_and_categorical_psi(self):
         left = self.write('l_drift.csv', 'id,amount,region\n' + ''.join(
-            '%d,%d,A\n' % (i, i) for i in range(1, 11)))
+            '%d,%d,A\n' % (i, i) for i in range(1, 201)))
         right = self.write('r_drift.csv', 'id,amount,region\n' + ''.join(
-            '%d,%d,B\n' % (i, i * 10 + 100) for i in range(1, 11)))
+            '%d,%d,B\n' % (i, i * 10 + 100) for i in range(1, 201)))
         result, _ = self.invoke('diff', left, right, '--drift')
         self.assertTrue(result['drift_detected'])
+        self.assertFalse(result['drift_sample_insufficient'])
         self.assertEqual(result['drift_severity'], 'major')
         entries = {entry['column']: entry for entry in result['distribution_drift']}
         self.assertEqual(entries['amount']['kind'], 'numeric')
@@ -209,30 +271,182 @@ class TestDiff(CliCase):
         self.assertNotIn('removed_categories', secret)
 
     def test_fail_on_drift_exit_codes(self):
-        left = self.write('l_fail.csv', 'id,region\n' + ''.join('%d,A\n' % i for i in range(1, 11)))
-        right = self.write('r_fail.csv', 'id,region\n' + ''.join('%d,B\n' % i for i in range(1, 11)))
+        left = self.write('l_fail.csv', 'id,region\n' + ''.join('%d,A\n' % i for i in range(1, 201)))
+        right = self.write('r_fail.csv', 'id,region\n' + ''.join('%d,B\n' % i for i in range(1, 201)))
         payload, run = self.run_diff(left, right, '--fail-on-drift', 'any', expected=1)
         self.assertEqual(payload['drift_severity'], 'major')
         self.assertIn('"ok":true', run.stdout)
         self.assertEqual(run.stderr, '')
         payload, _ = self.run_diff(left, right, '--fail-on-drift', 'major', expected=1)
         self.assertEqual(payload['drift_severity'], 'major')
-        same = self.write('same_fail.csv', 'id,region\n' + ''.join('%d,A\n' % i for i in range(1, 11)))
+        same = self.write('same_fail.csv', 'id,region\n' + ''.join('%d,A\n' % i for i in range(1, 201)))
         payload, run = self.run_diff(left, same, '--fail-on-drift', 'any')
         self.assertEqual(payload['drift_severity'], 'none')
         self.assertFalse(payload['drift_detected'])
+        self.assertFalse(payload['drift_sample_insufficient'])
         self.assertEqual(run.stderr, '')
 
-    def test_keyed_diff_enforces_memory_budget(self):
+    def test_drift_insufficient_sample_is_not_reported_as_drift(self):
+        left = self.write('l_tiny.csv', 'id,region\n1,A\n2,A\n3,A\n')
+        right = self.write('r_tiny.csv', 'id,region\n1,B\n2,C\n3,D\n')
+        result, _ = self.invoke('diff', left, right, '--drift')
+        self.assertEqual(result['drift_severity'], 'insufficient_sample')
+        self.assertFalse(result['drift_detected'])
+        self.assertTrue(result['drift_sample_insufficient'])
+        entry = next(item for item in result['distribution_drift'] if item['column'] == 'region')
+        self.assertEqual(entry['severity'], 'insufficient_sample')
+        self.assertFalse(entry['sample_adequate'])
+        self.assertEqual(entry['min_sample_rows'], 100)
+        self.assertGreater(entry['psi'], 0)
+        payload, run = self.run_diff(left, right, '--fail-on-drift', 'any')
+        self.assertEqual(payload['drift_severity'], 'insufficient_sample')
+        self.assertEqual(run.stderr, '')
+
+    def test_readiness_high_cardinality_drift_is_order_independent(self):
+        categories = ['category_%04d' % index for index in range(600)]
+        left = self.write('categories-left.csv', 'category\n' + '\n'.join(categories) + '\n')
+        reordered = self.write('categories-reordered.csv', 'category\n' + '\n'.join(reversed(categories)) + '\n')
+        result, _ = self.run_diff(left, reordered, '--fail-on-drift', 'major')
+        self.assertEqual(result['drift_severity'], 'none')
+        self.assertFalse(result['drift_detected'])
+        self.assertTrue(result['drift_approximate'])
+        self.assertEqual(result['distribution_drift'], [])
+        result, _ = self.run_diff(left, reordered, '--drift', '--require-complete', expected=1)
+        self.assertEqual(result['coverage_issues'], ['drift_approximate'])
+
+        concentrated = self.write('categories-concentrated.csv', 'category\n' + (categories[0] + '\n') * 600)
+        result, _ = self.run_diff(left, concentrated, '--fail-on-drift', 'major', expected=1)
+        entry, = result['distribution_drift']
+        self.assertEqual(entry['severity'], 'major')
+        self.assertTrue(entry['approximate'])
+        self.assertEqual(entry['left_sample_size'], 600)
+        self.assertEqual(entry['right_sample_size'], 600)
+        self.assertNotIn('new_categories', entry)
+        self.assertNotIn('removed_categories', entry)
+
+    def test_readiness_drift_gate_rejects_inconclusive_and_truncated_scans(self):
+        same = self.write('tiny-same.csv', 'region\nA\nA\n')
+        result, _ = self.run_diff(same, same, '--fail-on-drift', 'major', '--require-complete', expected=1)
+        self.assertEqual(result['drift_severity'], 'insufficient_sample')
+        self.assertEqual(result['coverage_issues'], ['drift_insufficient_sample'])
+        result, _ = self.run_diff(same, same, '--require-complete', '--max-scan-rows', '1', expected=1)
+        self.assertEqual(result['coverage_issues'], ['scan_truncated'])
+        for budget in (256, 20000):
+            with self.subTest(budget=budget):
+                result, run = self.run_diff(same, same, '--drift', '--require-complete',
+                                            '--max-chars', str(budget), '--cell-chars', '16', expected=1)
+                self.assertLessEqual(len(run.stdout), budget)
+                self.assertFalse(result['coverage_complete'])
+                self.assertEqual(result['coverage_issues'], ['drift_insufficient_sample'])
+
+    def test_readiness_drift_gate_distinguishes_exact_from_approximate(self):
+        exact = self.write('exact.csv', 'category\n' + ''.join('category_%03d\n' % index for index in range(256)))
+        result, _ = self.run_diff(exact, exact, '--fail-on-drift', 'major', '--require-complete')
+        self.assertTrue(result['coverage_complete'])
+        self.assertFalse(result['drift_approximate'])
+
+        shifted = self.write('shifted.csv', 'category\n' + ''.join('category_%03d\n' % index for index in range(1, 257)))
+        result, _ = self.run_diff(exact, shifted, '--drift', '--require-complete', expected=1)
+        self.assertTrue(result['drift_approximate'])
+        self.assertEqual(result['coverage_issues'], ['drift_approximate'])
+
+        numeric = self.write('numeric.csv', 'amount\n' + ''.join('%d\n' % index for index in range(4100)))
+        result, _ = self.run_diff(numeric, numeric, '--drift', '--require-complete', expected=1)
+        self.assertEqual(result['distribution_drift'], [])
+        self.assertEqual(result['coverage_issues'], ['drift_approximate'])
+
+    def test_release_strict_privacy_keeps_counts_without_key_or_category_previews(self):
+        left = self.write('privacy-left.csv', 'id,email\nkey-one,old@example.test\nkey-two,removed@example.test\n')
+        right = self.write('privacy-right.csv', 'id,email\nkey-one,new@example.test\nkey-three,added@example.test\n')
+        normal, _ = self.run_diff(left, right, '--key', 'id', '--drift')
+        private, run = self.run_diff(left, right, '--key', 'id', '--drift', '--strict-privacy')
+        self.assertTrue(private['strict_privacy'])
+        for name in ('rows_changed_count', 'keys_added_count', 'keys_removed_count', 'drift_severity'):
+            self.assertEqual(private[name], normal[name])
+        self.assertEqual(private['rows_changed_count'], 1)
+        self.assertEqual(private['keys_added_count'], 1)
+        self.assertEqual(private['keys_removed_count'], 1)
+        for name in ('rows_changed', 'keys_added', 'keys_removed'):
+            self.assertEqual(private[name], [])
+        entry = next(item for item in private['distribution_drift'] if item['column'] == 'email')
+        self.assertTrue(entry['categories_redacted'])
+        self.assertNotIn('new_categories', entry)
+        self.assertNotIn('removed_categories', entry)
+        self.assertNotIn('@example.test', run.stdout)
+        self.assertNotIn('key-one', run.stdout)
+        rejected, _ = self.run_diff(left, right, '--key', 'id', '--strict-privacy',
+                                    '--float-tol', '0.1', expected=2)
+        self.assertEqual(rejected['error']['code'], 'conflicting_options')
+
+    def test_release_strict_privacy_does_not_spill_raw_cells_or_key_previews(self):
+        from types import SimpleNamespace
         from unittest.mock import patch
-        left = self.write('l_mem.csv', 'id,v\n1,hello\n2,world\n')
-        right = self.write('r_mem.csv', 'id,v\n1,hello\n2,world\n')
+
+        from lib.diff import _KeyStore, diff_sources
+        from lib.source import DataSource
+
+        left = self.write('spill-private-left.jsonl', '{"id":"private-id","email":"a@example.test","amount":91712345}\n')
+        right = self.write('spill-private-right.jsonl', '{"id":"private-id","email":"b@example.test","amount":91712345}\n')
+        args = SimpleNamespace(key='id', max_scan_rows=10, limit=10, cell_chars=200, strict_privacy=True)
+        original_close = _KeyStore.close
+        all_keys = []
+
+        def inspect_and_close(store):
+            try:
+                rows = store.connection.execute('SELECT key, display, preview, numerics FROM keys').fetchall()
+                self.assertEqual(len(rows), 2)
+                for digest, display, preview, numerics in rows:
+                    self.assertIsNone(display)
+                    self.assertEqual(preview, '{}')
+                    self.assertEqual(numerics, '{}')
+                    self.assertEqual(digest, rows[0][0])
+                all_keys.append(rows[0][0])
+                contents = '\n'.join(store.connection.iterdump())
+                for raw in ('private-id', '@example.test', '91712345'):
+                    self.assertNotIn(raw, contents)
+            finally:
+                original_close(store)
+
+        with patch('lib.diff.DIFF_BYTES', 64), patch.object(_KeyStore, 'close', inspect_and_close):
+            for _ in range(2):
+                result = diff_sources(DataSource(left), DataSource(right), args)
+                self.assertEqual(result['key_store'], 'disk')
+                self.assertEqual(result['rows_changed_count'], 1)
+                self.assertEqual(result['rows_changed'], [])
+        self.assertNotEqual(all_keys[0], all_keys[1])
+
+    def test_keyed_diff_spills_to_disk_past_the_memory_budget(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from lib.diff import diff_sources
+        from lib.source import DataSource
+
+        left = self.write('l_mem.jsonl',
+                          '{"id":1,"v":"a"}\n{"id":2,"v":"b"}\n{"id":3,"v":"c"}\n')
+        right = self.write('r_mem.jsonl',
+                           '{"id":2,"v":"B"}\n{"id":3,"v":"c"}\n{"id":4,"v":"d"}\n')
+        args = SimpleNamespace(table_left=None, table_right=None, key='id', max_scan_rows=100,
+                               limit=10, cell_chars=200)
         with patch('lib.diff.DIFF_BYTES', 64):
-            from lib.common import DataError
-            from lib.diff import diff_sources
-            from lib.source import DataSource
-            from types import SimpleNamespace
-            args = SimpleNamespace(table_left=None, table_right=None, key='id', max_scan_rows=100, limit=10, cell_chars=200)
-            with self.assertRaises(DataError) as ctx:
-                diff_sources(DataSource(left), DataSource(right), args)
-            self.assertEqual(ctx.exception.code, 'resource_limit')
+            result = diff_sources(DataSource(left), DataSource(right), args)
+        self.assertEqual(result['key_store'], 'disk')
+        self.assertEqual(result['keys_added'], [4])
+        self.assertEqual(result['keys_removed'], [1])
+        self.assertEqual(result['rows_changed_count'], 1)
+        self.assertEqual(result['rows_changed'][0]['key'], 2)
+        self.assertEqual(result['rows_changed'][0]['changed_columns'], ['v'])
+        self.assertEqual(result['rows_changed'][0]['right']['v'], 'B')
+        self.assertEqual(result['duplicate_key_rows_left'], 0)
+
+    def test_keyed_diff_reports_memory_store_and_cleans_up(self):
+        import glob
+        import os
+
+        left = self.write('l_keep.csv', 'id,v\n1,a\n2,b\n')
+        right = self.write('r_keep.csv', 'id,v\n1,a\n2,B\n')
+        payload, _ = self.run_diff(left, right, '--key', 'id')
+        self.assertEqual(payload['key_store'], 'memory')
+        self.assertEqual(payload['rows_changed_count'], 1)
+        leftovers = glob.glob(os.path.join(os.environ.get('TEMP', ''), 'easy-datacheck-keys-*.sqlite'))
+        self.assertEqual(leftovers, [])
