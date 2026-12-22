@@ -50,6 +50,88 @@ class TestLogs(CliCase):
         self.assertEqual(result["groups"][0]["count"], 2)
         self.assertIn("at handle", result["groups"][0]["sample"])
 
+    def test_node_exception_lines_stay_with_their_timestamped_header(self):
+        text = ("2026-01-01T00:00:00Z ERROR unhandled rejection\n"
+                "Error: connect ECONNREFUSED 127.0.0.1:5432\n"
+                "    at TCPConnectWrap.afterConnect (node:net:1:1)\n"
+                "    at main (/app/x.js:2:1)\n"
+                "2026-01-01T00:00:01Z ERROR second failure\n")
+        result, _ = self.invoke("logs", self.write("node-timed.log", text), "--cell-chars", "4096")
+        self.assertEqual(result["event_count"], 2)
+        self.assertEqual(result["severity_counts"], {"ERROR": 2})
+        first = [group for group in result["groups"] if "unhandled rejection" in group["signature"]][0]
+        self.assertEqual(first["count"], 1)
+        self.assertIn("ECONNREFUSED", first["sample"])
+        self.assertIn("at main", first["sample"])
+
+    def test_oversized_lines_are_counted_not_turned_into_events(self):
+        from lib.common import MAX_RECORD
+        path = self.write("oversized.log", "2026-01-01T00:00:00Z ERROR first failure\n"
+                          + "x" * (MAX_RECORD + 10) + "\n"
+                          "2026-01-01T00:00:01Z ERROR second failure\n")
+        result, _ = self.invoke("logs", path, "--cell-chars", "4096")
+        self.assertEqual(result["event_count"], 2)
+        self.assertEqual(result["severity_counts"], {"ERROR": 2})
+        self.assertEqual(result["oversized_lines"], 1)
+        self.assertEqual(result["scanned_lines"], 3)
+        self.assertIn("Oversized log lines were omitted.", result["warnings"])
+        first = [group for group in result["groups"] if "first failure" in group["signature"]][0]
+        self.assertTrue(first["sample_truncated"])
+        self.assertNotIn("omitted", first["sample"])
+        unknown, _ = self.invoke("logs", path, "--level", "UNKNOWN")
+        self.assertEqual(unknown["matched_events"], 0)
+        only_oversized = self.write("only-oversized.log", "y" * (MAX_RECORD + 10) + "\n")
+        empty, _ = self.invoke("profile", only_oversized)
+        self.assertEqual(empty["event_count"], 0)
+        self.assertEqual(empty["severity_counts"], {})
+        self.assertEqual(empty["oversized_lines"], 1)
+
+    def test_oversized_header_does_not_pollute_the_previous_event(self):
+        from lib.common import MAX_RECORD
+        text = ("2026-01-01T00:00:00Z ERROR first failure\n"
+                "2026-01-01T00:00:01Z ERROR " + "y" * (MAX_RECORD + 10) + "\n"
+                "    at dropped (/app/dropped.js:1:1)\n"
+                "2026-01-01T00:00:02Z ERROR third failure\n")
+        result, _ = self.invoke("logs", self.write("oversized-header.log", text), "--cell-chars", "4096")
+        self.assertEqual(result["event_count"], 2)
+        self.assertEqual(result["severity_counts"], {"ERROR": 2})
+        self.assertEqual(result["oversized_lines"], 1)
+        first = [group for group in result["groups"] if "first failure" in group["signature"]][0]
+        self.assertFalse(first["sample_truncated"])
+        self.assertNotIn("at dropped", first["sample"])
+        self.assertFalse(any("at dropped" in group["sample"] for group in result["groups"]))
+
+    def test_warn_stack_followed_by_error_line_starts_an_error_event(self):
+        text = ("2026-01-01T00:00:00Z WARN slow request\n"
+                "    at handler (/app/x.js:1:1)\n"
+                "Error: database connection lost\n"
+                "    at db (/app/db.js:2:2)\n")
+        result, _ = self.invoke("logs", self.write("warn-stack.log", text), "--cell-chars", "4096")
+        self.assertEqual(result["event_count"], 2)
+        self.assertEqual(result["severity_counts"], {"WARN": 1, "ERROR": 1})
+        self.assertEqual(result["matched_events"], 1)
+        self.assertEqual(result["groups"][0]["signature"], "Error: database connection lost")
+        self.assertIn("at db", result["groups"][0]["sample"])
+
+    def test_go_fatal_error_after_timestamped_error_is_its_own_fatal_event(self):
+        text = ("2026-01-01T00:00:00Z ERROR worker broke\n"
+                "fatal error: concurrent map writes\n\n"
+                "goroutine 1 [running]:\nmain.main()\n\t/app/main.go:10 +0x1d\n")
+        result, _ = self.invoke("logs", self.write("go-fatal.log", text), "--cell-chars", "4096")
+        self.assertEqual(result["event_count"], 2)
+        self.assertEqual(result["severity_counts"], {"ERROR": 1, "FATAL": 1})
+        fatal = [group for group in result["groups"] if group["severity"] == "FATAL"][0]
+        self.assertEqual(fatal["signature"], "fatal error: concurrent map writes")
+        self.assertIn("main.main()", fatal["sample"])
+
+    def test_slash_date_with_t_separator_parses(self):
+        from lib.common import timestamp
+        self.assertEqual(timestamp("2026/12/09T12:00:00"), "2026-12-09T12:00:00Z")
+        self.assertEqual(timestamp("2026/12/09T12:00:00+08:00"), "2026-12-09T04:00:00Z")
+        path = self.write("slash-t.log", "2026/12/09T12:00:00 ERROR slash t failure\n")
+        result, _ = self.invoke("logs", path)
+        self.assertEqual(result["time_range"]["first"], "2026-12-09T12:00:00Z")
+
     def test_java_stacks_and_caused_by_cluster(self):
         text = ""
         for second, line in ((1, 12), (2, 99)):
@@ -183,6 +265,25 @@ class TestLogs(CliCase):
         for value, expected in (
             ("bEaReR abcdef", "Bearer [REDACTED]"),
             ("Authorization: Basic abcdef", "Authorization: [REDACTED]"),
+            ("Authorization: Bearer abcdef", "Authorization: [REDACTED]"),
+            ("authorization=Bearer abcdef", "authorization=[REDACTED]"),
+            ("Authorization: [Bearer abcdef]", "Authorization: [REDACTED]"),
+            ("authorization=[Bearer abcdef]", "authorization=[REDACTED]"),
+            ("Authorization: (Bearer abcdef)", "Authorization: [REDACTED]"),
+            ("Authorization: {Bearer abcdef}", "Authorization: [REDACTED]"),
+            ("headers=map[Authorization:[Bearer abcdef]]", "headers=map[Authorization:[REDACTED]]"),
+            ("curl -H 'Authorization: Bearer abc.def' ok", "curl -H 'Authorization: [REDACTED]' ok"),
+            ("Authorization: [Bearer abcdef", "Authorization: [REDACTED]"),
+            ("[Bearer abcdef]", "[Bearer [REDACTED]]"),
+            ("password=abc(def)", "password=[REDACTED]"),
+            ("token=abc[secret]", "token=[REDACTED]"),
+            ("api_key=key<val>", "api_key=[REDACTED]"),
+            ("authorization: map[Bearer abcdef]", "authorization: [REDACTED]"),
+            ("authorization: map[Basic abcdef]", "authorization: [REDACTED]"),
+            ("Bearer [abcdef]", "Bearer [REDACTED]"),
+            ("Bearer abc(def)xyz", "Bearer [REDACTED]"),
+            ("token=abc[secret]def", "token=[REDACTED]"),
+            ("password=[hunter2]def", "password=[REDACTED]"),
             ("https://user:secret@example.test/a", "https://[REDACTED]@example.test/a"),
             ('api-key="secret value"', "api-key=[REDACTED]"),
             ("password='a b c'", "password=[REDACTED]"),

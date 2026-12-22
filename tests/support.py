@@ -36,18 +36,20 @@ class CliCase(unittest.TestCase):
             stream.write(path.read_bytes())
         return target
 
-    def invoke(self, *arguments, ok=True, stdin=None):
+    def invoke(self, *arguments, ok=True, stdin=None, timeout=None):
         env = dict(os.environ, PYTHONIOENCODING="ascii", TMPDIR=str(self.directory),
                    TEMP=str(self.directory), TMP=str(self.directory))
         command = [sys.executable, "-B", str(CLI), *map(str, arguments)]
+        if timeout is None:
+            timeout = 30 if isinstance(stdin, bytes) else 15
         if isinstance(stdin, bytes):
             run = subprocess.run(command, cwd=self.directory, capture_output=True,
-                                 input=stdin, env=env, timeout=30)
+                                 input=stdin, env=env, timeout=timeout)
             stdout = run.stdout.decode("utf-8", "replace")
             stderr = run.stderr.decode("utf-8", "replace")
         else:
             run = subprocess.run(command, cwd=self.directory, capture_output=True, encoding="utf-8",
-                                 input=stdin, env=env, timeout=15)
+                                 input=stdin, env=env, timeout=timeout)
             stdout, stderr = run.stdout, run.stderr
         self.assertEqual(run.returncode, 0 if ok else 2, stderr + "\n" + stdout)
         try:

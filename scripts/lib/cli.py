@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import csv
 import importlib.util
+import json
 import math
 import platform
 import sqlite3
@@ -19,7 +20,7 @@ from .query import query
 from .sample import sample
 from .source import DataSource
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 
 class Parser(argparse.ArgumentParser):
@@ -57,7 +58,7 @@ def output_flags(parser, root=False):
     default = None if root else argparse.SUPPRESS
     parser.add_argument("--json", action="store_true", default=default, help="Emit clean UTF-8 JSON (also the default output format)")
     parser.add_argument("--max-chars", type=integer_between(256, 1000000), default=default,
-                        help="Total output character budget, including newline (default: 20000; minimum: 256)")
+                        help="Total output character budget, including newline (default: 20000; range: 256-1000000)")
     parser.add_argument("--cell-chars", type=integer_between(16, 8192), default=default,
                         help="Maximum string/cell characters in output (default: 200)")
     parser.add_argument("--limit", type=integer_between(1, 1000), default=default,
@@ -66,7 +67,7 @@ def output_flags(parser, root=False):
 
 def add_format_flag(parser):
     parser.add_argument("--format", choices=("csv", "tsv", "jsonl", "json", "log"), default=None,
-                        help="Explicit input format; required when reading from stdin '-'")
+                        help="Explicit input format; required for stdin '-' except for logs, which defaults to log")
 
 
 def add_delimiter_flag(parser, dest="delimiter", flag="--delimiter"):
@@ -205,12 +206,21 @@ def parser_for_cli():
     logs.add_argument("--top", type=integer_between(1, 1000), default=20, help="Top clusters (default: 20)")
     logs.add_argument("--max-scan-rows", type=integer_between(1, 10000000), default=1000000,
                       help="Maximum physical log lines (default: 1000000)")
-    add_format_flag(logs)
+    logs.add_argument("--format", choices=("log",), default=None,
+                      help="Input format for stdin '-'; logs always reads plain text (default: log)")
     redaction = logs.add_mutually_exclusive_group()
     redaction.add_argument("--redact", dest="redact", action="store_true", default=True, help="Redact credentials (default)")
     redaction.add_argument("--no-redact", dest="redact", action="store_false", help="Include original secrets in log samples; use only when authorized")
     output_flags(logs)
     return parser
+
+
+def _validate_source_options(source, table=None, sheet=None, allow_data_table=False):
+    """Reject table/sheet options that do not apply to the detected input format."""
+    if table is not None and source.format != "sqlite" and not (allow_data_table and table == "data"):
+        raise DataError("invalid_arguments", "--table applies only to SQLite inputs; this input is " + source.format + ".")
+    if sheet is not None and source.format != "xlsx":
+        raise DataError("invalid_arguments", "--sheet applies only to XLSX inputs; this input is " + source.format + ".")
 
 
 def _coverage_issues(command, result):
@@ -256,12 +266,16 @@ def main(argv=None):
                 pass
     try:
         args = parser.parse_args(argv)
+        explicit_limit = getattr(args, "limit", None) is not None
         args.max_chars = args.max_chars or DEFAULT_CHARS
         args.cell_chars = args.cell_chars or DEFAULT_CELL
         args.limit = args.limit or 50
         if not args.command:
             parser.print_help()
             return 0
+        if explicit_limit and args.command in ("doctor", "check", "pii", "sample"):
+            raise DataError("invalid_arguments", "--limit is not used by " + args.command
+                            + "; it applies to query, profile, diff and logs.")
         if args.command == "doctor":
             try:
                 duckdb_available = importlib.util.find_spec("duckdb") is not None
@@ -274,6 +288,8 @@ def main(argv=None):
                               delimiter=getattr(args, "delimiter_left", None))
             right = DataSource(args.right, getattr(args, "table_right", None), getattr(args, "sheet_right", None),
                                delimiter=getattr(args, "delimiter_right", None))
+            _validate_source_options(left, getattr(args, "table_left", None), getattr(args, "sheet_left", None))
+            _validate_source_options(right, getattr(args, "table_right", None), getattr(args, "sheet_right", None))
             result = diff_sources(left, right, args)
         elif args.command == "check":
             if args.propose and (args.rules or args.rule):
@@ -282,6 +298,7 @@ def main(argv=None):
                 raise DataError("invalid_arguments", "Specify --rules or at least one --rule.")
             source = DataSource(args.path, getattr(args, "table", None), getattr(args, "sheet", None),
                                 fmt=args.format, delimiter=getattr(args, "delimiter", None))
+            _validate_source_options(source, getattr(args, "table", None), getattr(args, "sheet", None))
             result = propose_rules(source, args) if args.propose else check_source(source, args)
         else:
             fmt = args.format
@@ -289,6 +306,11 @@ def main(argv=None):
                 fmt = "log"
             source = DataSource(args.path, getattr(args, "table", None), getattr(args, "sheet", None), fmt=fmt,
                                 delimiter=getattr(args, "delimiter", None))
+            if args.command == "query":
+                _validate_source_options(source, getattr(args, "table", None), getattr(args, "sheet", None),
+                                         allow_data_table=True)
+            elif args.command in ("profile", "sample", "pii"):
+                _validate_source_options(source, getattr(args, "table", None), getattr(args, "sheet", None))
             if args.command == "profile":
                 if source.format == "sqlite":
                     result = sqlite_profile(source, args, strict_privacy=args.strict_privacy)
@@ -326,12 +348,30 @@ def main(argv=None):
         sys.stderr.write(redact(error_code + ": " + str(exc))[:1000] + "\n")
     except KeyboardInterrupt:
         code = 130
-        payload = {"ok": False, "command": getattr(args, "command", None),
+        payload = {"ok": False, "skill": "easy-datacheck", "command": getattr(args, "command", None),
                    "error": {"code": "interrupted", "message": "Interrupted by the operator."}}
+        sys.stderr.write("interrupted: Interrupted by the operator.\n")
+    except Exception as exc:
+        # Last-resort envelope: --json output must stay JSON even for an
+        # unexpected exception type.
+        code = 2
+        detail = redact(str(exc) or type(exc).__name__)
+        payload = {"ok": False, "skill": "easy-datacheck", "command": getattr(args, "command", None),
+                   "error": {"code": "internal_error", "message": detail}}
+        sys.stderr.write(redact("internal_error: " + detail)[:1000] + "\n")
+    budget = getattr(args, "max_chars", None) or fallback_budget
+    cell_chars = getattr(args, "cell_chars", None) or DEFAULT_CELL
     try:
-        sys.stdout.write(render(payload, getattr(args, "max_chars", None) or fallback_budget,
-                                getattr(args, "cell_chars", None) or DEFAULT_CELL,
-                                secrets=getattr(args, "redact", True) or code != 0))
+        encoded = render(payload, budget, cell_chars, secrets=getattr(args, "redact", True) or code != 0)
+    except (TypeError, ValueError) as exc:
+        code = 2
+        detail = redact("Result cannot be serialized: " + str(exc))[:300]
+        payload = {"ok": False, "skill": "easy-datacheck", "command": getattr(args, "command", None),
+                   "error": {"code": "output_error", "message": detail}}
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+        sys.stderr.write("output_error: " + detail + "\n")
+    try:
+        sys.stdout.write(encoded)
     except BrokenPipeError:
         return 0
     return code

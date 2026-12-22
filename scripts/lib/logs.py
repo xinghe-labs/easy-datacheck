@@ -8,9 +8,11 @@ import json
 from collections import Counter, deque
 
 from .common import DataError, clipped, redact, timestamp
-from .source import DataSource, bounded_lines
+from .source import DataSource, bounded_lines_with_prefix
 
 LEVEL_RE = re.compile(r"\b(TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL|CRITICAL)\b", re.I)
+TIMESTAMP_HEADER_RE = re.compile(r"^\s*[\[{]?\d{4}(?:-\d{2}-\d{2}|/\d{2}/\d{2})[T ]")
+LEVEL_HEADER_RE = re.compile(r"^\s*\[?(?:TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL|CRITICAL)\b", re.I)
 HEADER_RE = re.compile(r"^\s*(?:[\[{]?\d{4}(?:-\d{2}-\d{2}|/\d{2}/\d{2})[T ]|\[?(?:TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL|CRITICAL)\b)", re.I)
 EXCEPTION_RE = re.compile(r"^(?:[\w.$]*(?:Error|Exception)(?::|\b)|panic:|fatal error:|Exception in thread)")
 ACCESS_STATUS_RE = re.compile(r'"[A-Z]+\s+[^"]+"\s+(\d{3})\b')
@@ -123,6 +125,12 @@ def time_key(value):
     return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+def _looks_like_header(line):
+    return bool(TIMESTAMP_HEADER_RE.match(line)) or (
+        bool(LEVEL_HEADER_RE.match(line))
+        and (line.startswith("fatal error:") or not EXCEPTION_RE.match(line)))
+
+
 class LogReader:
     def __init__(self, sources, max_lines, grep=None):
         self.sources = list(sources) if isinstance(sources, (list, tuple)) else [sources]
@@ -139,8 +147,9 @@ class LogReader:
 
     def _events(self, source):
         current = None
+        skip_body = False
         with source.open_text() as stream:
-            for line in bounded_lines(stream):
+            for line, prefix in bounded_lines_with_prefix(stream):
                 if self.lines >= self.max_lines:
                     self.truncated = True
                     if current is not None:
@@ -148,18 +157,36 @@ class LogReader:
                     break
                 self.lines += 1
                 if line is None:
+                    # Oversized lines are counted, never turned into synthetic
+                    # events. A dropped header also drops its continuation lines;
+                    # otherwise the dropped line interrupted the current event.
                     self.oversized_lines += 1
-                    line = "[oversized log line omitted]\n"
+                    if prefix is not None and _looks_like_header(prefix):
+                        skip_body = True
+                    elif current is not None:
+                        current["sample_truncated"] = True
+                    continue
                 structured = self._json_event(line)
+                if skip_body:
+                    if structured is None and not _looks_like_header(line):
+                        continue
+                    skip_body = False
                 if structured is not None:
                     if current:
                         yield current
                         current = None
                     yield structured
                     continue
-                is_header = bool(HEADER_RE.match(line))
                 is_traceback = line.startswith("Traceback (most recent call last):")
                 is_exception = bool(EXCEPTION_RE.match(line))
+                # A bare "Error: ..." line continues the ERROR/FATAL event above it
+                # (Node/Java/Python stacks) instead of starting a new event, unless
+                # that event already ended in an exception or is not an error.
+                exception_detail = bool(is_exception and not line.startswith("fatal error:")
+                                        and current and not current["terminal"]
+                                        and current["severity"] in ("ERROR", "FATAL"))
+                is_header = bool(TIMESTAMP_HEADER_RE.match(line)) or (
+                    bool(LEVEL_HEADER_RE.match(line)) and not exception_detail)
                 continuation = (line[:1].isspace() or line.startswith(("Caused by:", "Suppressed:", "goroutine ", "...", "During handling", "The above exception"))
                                 or bool(current and current["go_stack"]))
                 boundary = current and (is_header or (is_traceback and current["traceback"] and not current["chain"]) or

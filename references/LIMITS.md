@@ -1,0 +1,11 @@
+# Hard resource boundaries
+
+See [COMMANDS.md](COMMANDS.md) for the common interface and [ERRORS.md](ERRORS.md) for error codes.
+
+- Maximum observed columns: 256; column-name length: 1024 characters.
+- `check` rules files are capped at 1 MiB and checked before reading. `unique` keeps SHA-256 digests under a 32 MiB budget and raises `resource_limit` when exceeded. At most 5 failing examples per rule are retained (`--max-examples 0-5`, default 3). `pii` retains at most 1000 findings; `diff --drift` keeps per-column numeric reservoirs (4,096 values) and category counters (256 categories); `diff --key` holds keyed rows in memory up to 64 MiB and then spills them to a temporary SQLite file that is removed when the diff finishes.
+- Retained query previews and sample rows have a 16 MiB estimated memory cap. Query preview output sets `memory_limited`/`truncated` if reached; sampling fails with `resource_limit` so its allocation semantics remain intact. Stratification keys are limited to 4096 characters; at most 10000 SQLite tables/views are enumerated.
+- Maximum JSON record/physical text line: 4 Mi characters; CSV fields: 1 Mi characters. Oversized JSONL lines are skipped with counts, oversized CSV physical lines and JSON records fail, oversized log lines are omitted and counted (they never become synthetic events; an interrupted event is marked `sample_truncated`). Nested/large field previews are trimmed at 1 Mi characters, with `cells_truncated` disclosed. Malformed deep JSON fails cleanly.
+- Compressed SQLite and Parquet snapshots are limited to 512 MiB decompressed on disk and cleaned on exit. Input databases are never overwritten. Live SQLite locking/WAL conditions can still cause read failures; use an authorized consistent snapshot if necessary.
+- Query imports: 64 MiB estimated load budget and `--max-load-rows` (default 100000, maximum 1000000); SQL length 65536 characters; SQLite expression/column/result-size limits on bindings that support them. DuckDB and SQLite queries are interrupted after about 5 seconds.
+- A high output budget does not remove scan/import/memory limits. Use a narrower SELECT, filters, smaller `--n` or a chosen SQLite table to get focused evidence.

@@ -150,9 +150,10 @@ def prepare(folder, scenarios=SCENARIOS):
     shutil.copyfile(ROOT / "SKILL.md", skill / "SKILL.md")
     shutil.copytree(ROOT / "scripts", skill / "scripts",
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    (skill / "references").mkdir()
-    for name in ("COMMANDS.md", "PROFILE_QUERY.md", "SAMPLE_LOGS.md"):
-        shutil.copyfile(ROOT / "references" / name, skill / "references" / name)
+    references = skill / "references"
+    references.mkdir()
+    for source in sorted((ROOT / "references").glob("*.md")):
+        shutil.copyfile(source, references / source.name)
     for case in scenarios:
         target = folder / case.name
         target.mkdir()

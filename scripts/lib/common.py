@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import decimal
 import hashlib
 import json
 import math
@@ -50,7 +51,7 @@ def value_digest(value, *, trim=False, ignore_case=False, hash_key=None):
         normalized = None
     else:
         normalized = value
-    encoded = json.dumps(normalized, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    encoded = json.dumps(normalized, ensure_ascii=False, sort_keys=True, default=_json_default).encode("utf-8")
     if hash_key is not None:
         return hashlib.blake2b(encoded, key=hash_key, digest_size=16).digest()
     return hashlib.sha256(encoded).digest()[:16]
@@ -77,15 +78,19 @@ def _redact_url_credentials(match):
     return match[1] + "[REDACTED]@"
 
 
+_REDACT_END = r"""(?=$|[\s,;&}\]\)>'"])"""
 REDACTIONS = (
-    (re.compile(r"(?i)\bBearer\s+[^\s,;\"'<>]+"), "Bearer [REDACTED]"),
-    (re.compile(r"(?i)(\bauthorization\s*[:=]\s*)Basic\s+[^\s,;\"'<>]+"), _redact_value),
     (re.compile(r"(?i)(https?://)[^\s/@:]+:[^\s/@]+@"), _redact_url_credentials),
+    # Consume an optional auth scheme (and wrapping brackets/quotes) with the value
+    # so "Authorization: Bearer x" and "[Bearer x]" become one redaction.
     (re.compile(
         r"(?i)([\"']?(?:api[-_]?key|access[-_]?key|secret[-_]?key|password|passwd|pwd|"
         r"(?:access[-_]?|refresh[-_]?|auth[-_]?)?token|secret|authorization)[\"']?\s*[:=]\s*)"
-        r"(?:\"[^\"]*\"|'[^']*'|[^\s,;&}]+)"
+        r"(?:(?:[A-Za-z_][A-Za-z0-9_]*)?[\[({<][^)\]}>\n]*[)\]}>]" + _REDACT_END +
+        r"|\"[^\"]*\"|'[^']*'|(?:[\[({<]\s*)?(?:(?:Bearer|Basic|Token)\s+)?[^\s,;&]*[^\s,;&}'\"])"
     ), _redact_value),
+    (re.compile(r"""(?i)\bBearer\s+(?:[\[({<][^)\]}>\n]*[)\]}>]|[^\s,;&]*[^\s,;&}'"\])}])"""),
+     "Bearer [REDACTED]"),
     (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|AKIA[A-Z0-9]{16}|gh[pousr]_[A-Za-z0-9]{16,})\b"), "[REDACTED]"),
 )
 
@@ -146,7 +151,7 @@ def timestamp(value):
                                  tzinfo=dt.timezone(-offset if sign == "-" else offset))
         else:
             if "/" in text:
-                date_part, clock = text.split(" ", 1)
+                date_part, clock = re.split(r"[T ]", text, 1)
                 text = date_part.replace("/", "-") + " " + clock
             text = text.replace(",", ".")
             text = re.sub(r"\.(\d+)", lambda m: "." + (m.group(1) + "000000")[:6], text)
@@ -205,7 +210,16 @@ def quote_identifier(name):
     return '"' + name.replace('"', '""') + '"'
 
 
-def sanitize(value, cell_chars, secrets=True):
+def sanitize(value, cell_chars, secrets=True, changed=None):
+    """Make a value JSON-safe; append to ``changed`` when redaction/clipping altered it.
+
+    Plain scalar conversion (date/time/Decimal/bytes-to-hex excepted) is not
+    reported as a change, so output_truncated only reflects real loss.
+    """
+    def mark():
+        if changed is not None:
+            changed.append(True)
+
     if isinstance(value, dict):
         result = {}
         for key, item in value.items():
@@ -215,20 +229,54 @@ def sanitize(value, cell_chars, secrets=True):
             while safe_key in result:
                 safe_key = clipped(base, max(1, cell_chars - len(str(suffix)) - 1)) + "_" + str(suffix)
                 suffix += 1
+            if safe_key != key_text:
+                mark()
             if secrets and is_secret_name(key_text):
+                if item is not None:
+                    mark()
                 result[safe_key] = "[REDACTED]" if item is not None else None
             else:
-                result[safe_key] = sanitize(item, cell_chars, secrets)
+                result[safe_key] = sanitize(item, cell_chars, secrets, changed)
         return result
     if isinstance(value, (list, tuple)):
-        return [sanitize(item, cell_chars, secrets) for item in value]
+        if isinstance(value, tuple):
+            mark()
+        return [sanitize(item, cell_chars, secrets, changed) for item in value]
     if isinstance(value, bytes):
-        return clipped(value.hex(), cell_chars)
+        text = value.hex()
+        result = clipped(text, cell_chars)
+        if result != text:
+            mark()
+        return result
     if isinstance(value, str):
-        return clipped(redact(value) if secrets else value, cell_chars)
+        result = clipped(redact(value) if secrets else value, cell_chars)
+        if result != value:
+            mark()
+        return result
     if isinstance(value, float) and not math.isfinite(value):
+        mark()
         return None
-    return value
+    if isinstance(value, (dt.datetime, dt.date, dt.time)):
+        return value.isoformat()
+    if isinstance(value, (dt.timedelta, decimal.Decimal)):
+        text = str(value)
+        result = clipped(text, cell_chars)
+        if result != text:
+            mark()
+        return result
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    text = str(value)
+    result = clipped(redact(text) if secrets else text, cell_chars)
+    if result != text:
+        mark()
+    return result
+
+
+def _json_default(value):
+    if isinstance(value, (dt.datetime, dt.date, dt.time)):
+        return value.isoformat()
+    return str(value)
 
 
 def _fallback(identity, max_chars, verdict):
@@ -247,7 +295,7 @@ def _fallback(identity, max_chars, verdict):
         if text:
             result["error"]["message"] = text
     def encode():
-        return json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n"
+        return json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=_json_default) + "\n"
 
     encoded = encode()
     while len(encoded) > max_chars and result.get("error", {}).get("message"):
@@ -281,7 +329,8 @@ def render(payload, max_chars, cell_chars=DEFAULT_CELL, secrets=True):
             result["rows_returned"] = len(result["rows"])
         if isinstance(result.get("groups"), list):
             result["groups_returned"] = len(result["groups"])
-        return json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
+        return json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+                          default=_json_default) + "\n"
 
     encoded = encode()
     while len(encoded) > max_chars:
@@ -298,7 +347,7 @@ def render(payload, max_chars, cell_chars=DEFAULT_CELL, secrets=True):
                         # halving it would drop the message the caller needs.
                         continue
                     if isinstance(item, (dict, list)) and item:
-                        candidates.append((len(json.dumps(item, ensure_ascii=False)), obj, key))
+                        candidates.append((len(json.dumps(item, ensure_ascii=False, default=_json_default)), obj, key))
                     if isinstance(item, (dict, list)):
                         visit(item)
             elif isinstance(obj, list):

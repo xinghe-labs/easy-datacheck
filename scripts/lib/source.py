@@ -107,16 +107,23 @@ def text_open(path, encoding):
 
 
 def bounded_lines(stream):
+    for line, _ in bounded_lines_with_prefix(stream):
+        yield line
+
+
+def bounded_lines_with_prefix(stream):
+    """Yield (line, None) for normal lines and (None, prefix) for oversized ones."""
     while True:
         line = stream.readline(MAX_RECORD + 1)
         if not line:
             return
         if len(line) > MAX_RECORD:
+            prefix = line[:256]
             while line and not line.endswith("\n"):
                 line = stream.readline(MAX_RECORD + 1)
-            yield None
+            yield None, prefix
         else:
-            yield line
+            yield line, None
 
 
 def deadline(connection, seconds=5.0):
@@ -147,6 +154,28 @@ def sqlite_snapshot_path(path):
 
 
 @contextmanager
+def parquet_path(path):
+    """Yield a plain Parquet path, decompressing .gz into a bounded temporary snapshot."""
+    path = Path(path)
+    if path.suffix.lower() != ".gz":
+        yield path
+        return
+    with tempfile.TemporaryDirectory(prefix="easy-datacheck-") as temp:
+        target = Path(temp) / "snapshot.parquet"
+        with binary_open(path) as src, target.open("wb") as dst:
+            size = 0
+            while True:
+                chunk = src.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > 512 * 1024 * 1024:
+                    raise DataError("resource_limit", "Compressed Parquet exceeds the 512 MiB snapshot limit.")
+                dst.write(chunk)
+        yield target
+
+
+@contextmanager
 def readonly_database(path):
     with sqlite_snapshot_path(path) as target:
         connection = sqlite3.connect(target.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
@@ -156,7 +185,6 @@ def readonly_database(path):
                 connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 4 * 1024 * 1024)
             if hasattr(connection, "enable_load_extension"):
                 connection.enable_load_extension(False)
-            deadline(connection)
             yield connection
         finally:
             connection.close()
@@ -584,6 +612,29 @@ class DataSource:
                 raise DataError("resource_limit", "Column name exceeds 1024 characters.")
             self.columns.append(name)
 
+    def read_csv_headers(self):
+        """Parse the CSV/TSV header with the same naming rules as row streaming."""
+        if self.format not in ("csv", "tsv"):
+            return None
+        with self.open_text() as stream:
+            def csv_lines():
+                for line in bounded_lines(stream):
+                    if line is None:
+                        raise DataError("resource_limit", "CSV physical line exceeds 4 MiB.")
+                    yield line
+
+            reader = csv.reader(csv_lines(), delimiter=self.delimiter or ("\t" if self.format == "tsv" else ","),
+                                strict=True)
+            try:
+                headers = next(reader)
+            except StopIteration:
+                return []
+            except csv.Error as exc:
+                raise DataError("input_error", "Cannot read CSV header: " + str(exc)) from exc
+        self.columns = []
+        self.apply_headers(headers, "CSV")
+        return list(self.columns)
+
     def xlsx_rows(self):
         stream = self.open_binary()
         try:
@@ -665,36 +716,52 @@ class DataSource:
                 duckdb = importlib.import_module("duckdb")
             except Exception as exc:
                 raise DataError("optional_dependency_missing", "Parquet inputs require optional package 'duckdb'. Install it in an authorized environment.") from exc
-            connection = duckdb.connect(":memory:")
-            try:
-                connection.execute("PRAGMA enable_progress_bar=false")
-                path_sql = str(self.path).replace("'", "''")
-                cursor = connection.execute("SELECT * FROM read_parquet('" + path_sql + "')")
-                self.columns = [item[0] for item in (cursor.description or [])]
-                if len(self.columns) > MAX_COLUMNS:
-                    raise DataError("resource_limit", "Input exceeds the 256-column limit.")
-                if hasattr(cursor, "fetchmany"):
-                    while True:
-                        batch = cursor.fetchmany(1024)
-                        if not batch:
-                            break
-                        for values in batch:
+            with parquet_path(self.path) as parquet:
+                connection = None
+                cursor = None
+                try:
+                    connection = duckdb.connect(":memory:")
+                    connection.execute("PRAGMA enable_progress_bar=false")
+                    path_sql = str(parquet).replace("'", "''")
+                    cursor = connection.execute("SELECT * FROM read_parquet('" + path_sql + "')")
+                    self.columns = [item[0] for item in (cursor.description or [])]
+                    if len(self.columns) > MAX_COLUMNS:
+                        raise DataError("resource_limit", "Input exceeds the 256-column limit.")
+                    if hasattr(cursor, "fetchmany"):
+                        while True:
+                            batch = cursor.fetchmany(1024)
+                            if not batch:
+                                break
+                            for values in batch:
+                                yield self.normalize(dict(zip(self.columns, (_parquet_value(item) for item in values))))
+                    else:
+                        for values in cursor.fetchall():
                             yield self.normalize(dict(zip(self.columns, (_parquet_value(item) for item in values))))
-                else:
-                    for values in cursor.fetchall():
-                        yield self.normalize(dict(zip(self.columns, (_parquet_value(item) for item in values))))
-            finally:
-                connection.close()
+                except DataError:
+                    raise
+                except Exception as exc:
+                    raise DataError("input_error", "Cannot read Parquet input: " + str(exc)) from exc
+                finally:
+                    if cursor is not None and hasattr(cursor, "close"):
+                        cursor.close()
+                    if connection is not None:
+                        connection.close()
             return
         if self.format == "sqlite":
             with readonly_database(self.path) as connection:
                 self.table = choose_table(connection, self.table)
                 cursor = connection.execute("SELECT * FROM " + quote_identifier(self.table))
-                self.columns = [item[0] for item in cursor.description]
-                if len(self.columns) > MAX_COLUMNS:
-                    raise DataError("resource_limit", "Input exceeds the 256-column limit.")
-                for values in cursor:
-                    yield self.normalize(dict(zip(self.columns, values)))
+                try:
+                    self.columns = [item[0] for item in cursor.description]
+                    if len(self.columns) > MAX_COLUMNS:
+                        raise DataError("resource_limit", "Input exceeds the 256-column limit.")
+                    for values in cursor:
+                        yield self.normalize(dict(zip(self.columns, values)))
+                finally:
+                    # Finalize the statement before the connection (and the .gz
+                    # snapshot directory) is released; Windows keeps the file
+                    # locked while a cursor is still open.
+                    cursor.close()
             return
         with self.open_text() as stream:
             if self.format in ("csv", "tsv"):

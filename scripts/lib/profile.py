@@ -11,12 +11,13 @@ from collections import Counter
 from contextlib import closing
 
 from .common import DEFAULT_CELL, DataError, is_secret_name, clipped, quote_identifier, typed, value_shape
-from .source import choose_table, readonly_database, table_names
+from .source import choose_table, deadline, readonly_database, table_names
 
 DISTINCT_CAP = 2048
 FREQUENCY_CAP = 256
 NUMERIC_SAMPLE = 4096
 SHORT_KEY_LIMIT = 64
+PROPOSAL_VALUE_CHARS = 1024
 LEADING_ZERO_RE = re.compile(r"[+-]?0\d+")
 
 
@@ -52,6 +53,7 @@ class ColumnStats:
         self.distinct = set()
         self.distinct_capped = False
         self.frequencies = {}
+        self.frequency_values = {}
         self.frequency_approximate = False
         self.heap = []
         self.sequence = 0
@@ -59,6 +61,7 @@ class ColumnStats:
         self.zero_count = 0
         self.negative_count = 0
         self.minimum = self.maximum = None
+        self.exact_minimum = self.exact_maximum = None
         self.mean = 0.0
         self.m2 = 0.0
         self.leading_zero_numeric = 0
@@ -115,11 +118,16 @@ class ColumnStats:
             self._push(key, entry[1])
         elif len(self.frequencies) < FREQUENCY_CAP:
             self.frequencies[key] = [clipped(value, 200), 1, 0]
+            if kind == "string" and len(value) <= PROPOSAL_VALUE_CHARS:
+                self.frequency_values[key] = value
             self._push(key, 1)
         else:
             least = self._pop_least()
             count = self.frequencies.pop(least)[1]
+            self.frequency_values.pop(least, None)
             self.frequencies[key] = [clipped(value, 200), count + 1, count]
+            if kind == "string" and len(value) <= PROPOSAL_VALUE_CHARS:
+                self.frequency_values[key] = value
             self._push(key, count + 1)
             self.frequency_approximate = True
         if kind in ("int", "float"):
@@ -131,6 +139,10 @@ class ColumnStats:
                 self.negative_count += 1
             self.minimum = number if self.minimum is None else min(self.minimum, number)
             self.maximum = number if self.maximum is None else max(self.maximum, number)
+            # Keep the typed int/float for exact bounds: float(value) rounds
+            # integers above 2**53 and would make proposed min/max rules fail.
+            self.exact_minimum = value if self.exact_minimum is None else min(self.exact_minimum, value)
+            self.exact_maximum = value if self.exact_maximum is None else max(self.exact_maximum, value)
             delta = number - self.mean
             self.mean += delta / self.numeric_count
             self.m2 += delta * (number - self.mean)
@@ -149,6 +161,14 @@ class ColumnStats:
                     least = min(self.shapes, key=self.shapes.get)
                     count = self.shapes.pop(least)
                     self.shapes[shape] = count + 1
+
+    def proposal_hints(self, top_k=20):
+        """Exact bounds and untruncated frequent values for check --propose."""
+        entries = sorted(self.frequencies.items(), key=lambda item: (-item[1][1], item[1][0]))[:top_k]
+        values = [self.frequency_values[key] for key, _ in entries if key in self.frequency_values]
+        complete = len(values) == len(entries)
+        return {"min": self.exact_minimum, "max": self.exact_maximum,
+                "values": values if complete and values else None}
 
     def result(self, rows, top_k, strict_privacy=False):
         kinds = set(self.types)
@@ -254,7 +274,7 @@ class ColumnStats:
         return result
 
 
-def tabular_profile(source, max_scan_rows, top_k, strict_privacy=False):
+def tabular_profile(source, max_scan_rows, top_k, strict_privacy=False, hints=None):
     columns = {}
     count, truncated = 0, False
     scanned_names = []
@@ -272,6 +292,9 @@ def tabular_profile(source, max_scan_rows, top_k, strict_privacy=False):
     for name in scanned_names if count else source.columns:
         if name not in columns:
             columns[name] = ColumnStats(name)
+    if hints is not None:
+        for name, stats in columns.items():
+            hints[name] = stats.proposal_hints()
     result = {**source.metadata(), "scanned_rows": count, "row_count": None if truncated else count,
               "row_count_is_exact": not truncated, "truncated": truncated,
               "column_names": list(columns), "columns": [value.result(count, top_k, strict_privacy) for value in columns.values()],
@@ -284,6 +307,9 @@ def tabular_profile(source, max_scan_rows, top_k, strict_privacy=False):
 def sqlite_profile(source, args, strict_privacy=False):
     strict_privacy = bool(strict_privacy or getattr(args, "strict_privacy", False))
     with readonly_database(source.path) as connection:
+        # Schema counts are metadata queries; the 5-second query deadline keeps
+        # a pathological database from stalling profile (row scans are unlimited).
+        deadline(connection)
         names = table_names(connection)
         if args.table:
             choose_table(connection, args.table)

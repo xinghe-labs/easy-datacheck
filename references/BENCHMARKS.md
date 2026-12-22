@@ -19,7 +19,7 @@ Each workload uses one unreported warmup and three measured runs by default. Eve
 
 ## Baselines: December 17, 2026
 
-Both runs used easy-datacheck 0.2.0 on the same Intel Core i5-1155G7 host (8 logical CPUs), with one warmup and three measured runs per cell using the command above.
+Both runs used the optimized working tree later released as easy-datacheck 0.2.1 (the published 0.2.0 build predates `tests/benchmark.py`) on the same Intel Core i5-1155G7 host (8 logical CPUs), with one warmup and three measured runs per cell using the command above. The numbers here and in the same-host comparison below come from separate sessions on the same host; treat cross-table differences as run-to-run variation, not code differences.
 
 - Windows x64 build 26300, Python 3.11.5, 15.8 GiB system memory.
 - Ubuntu 24.04 under WSL 2 (x86-64), Python 3.12.3, 7.8 GiB visible to the guest.
@@ -42,7 +42,7 @@ In both runs, log scanning stayed near 24 MiB, and the largest keyed comparison 
 
 A Windows `cProfile` run of the original 100,000-record workload attributed about 87% of profiled time to scanning, including migration to SQLite. Credential redaction alone took about a third of profiled time. The optimized code reuses compiled redaction rules, serializes redacted row previews once, migrates to SQLite without copying the in-memory store to a list, and avoids decoding matches with identical stored digests. It only decodes row previews included in the result.
 
-On the same host and runtimes, the original code at `d9b5c3d` and the optimized code used the same fixtures and CLI arguments. Each version ran one warmup and three measured fresh processes, with the version order alternating across repetitions. To repeat the workload on either version, put this same runner at `tests/benchmark.py` alongside that version's `scripts/` and run:
+On the same host and runtimes, the original code at `d9b5c3d` and the optimized code used the same fixtures and CLI arguments. Each version ran one warmup and three measured fresh processes, with the version order alternating across repetitions. The "Before" column measures commit `d9b5c3d`, the pre-optimization tree; "After" measures the optimized tree released as v0.2.1. To repeat the workload on either version, put this same runner at `tests/benchmark.py` alongside that version's `scripts/` and run:
 
 ```bash
 python -B tests/benchmark.py --workloads diff --sizes 10000 100000 --repeats 3

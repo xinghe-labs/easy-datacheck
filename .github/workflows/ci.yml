@@ -13,11 +13,11 @@ jobs:
         include:
           - os: ubuntu-latest
             python: "3.11"
-          - os: ubuntu-24.04
+          - os: ubuntu-latest
             python: "3.9"
-          - os: macos-26-intel
+          - os: macos-latest
             python: "3.9"
-          - os: macos-26-intel
+          - os: macos-latest
             python: "3.11"
           - os: windows-latest
             python: "3.9"
@@ -34,6 +34,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -B scripts/easy-datacheck.py doctor --json
+      - run: python -B scripts/easy-datacheck.py --version
       - run: python -B -m unittest discover -s tests -v
       - run: python -m pip install build
       - run: python -m build
@@ -49,7 +50,11 @@ jobs:
           if-no-files-found: error
 
   optional-duckdb:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
     steps:
@@ -59,6 +64,9 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      - run: pip install duckdb
+      - run: pip install "duckdb==2.0.1"
+      - name: Prepare the local DuckDB sqlite extension
+        run: python -c "import duckdb; duckdb.connect().execute('LOAD sqlite')"
       - run: python -B scripts/easy-datacheck.py doctor --json
+      - run: python -B -m unittest discover -s tests -p "test_duckdb_integration.py" -v
       - run: python -B tests/duckdb_integration.py

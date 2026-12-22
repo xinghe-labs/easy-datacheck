@@ -8,7 +8,7 @@ import re
 from contextlib import closing
 from pathlib import Path
 
-from .common import DataError, clipped, is_missing_key, is_secret_name, sanitize, typed, value_digest
+from .common import DataError, clipped, is_missing_key, is_secret_name, redact, sanitize, typed, value_digest
 from .profile import tabular_profile
 
 RULES_MAX_BYTES = 1024 * 1024
@@ -119,7 +119,12 @@ def _load_rules_file(path):
     if not target.is_file():
         raise DataError("file_not_found", "Rules file is not a readable file: " + str(target))
     try:
+        # Check the size before reading so an oversized file is never loaded.
+        if target.stat().st_size > RULES_MAX_BYTES:
+            raise DataError("resource_limit", "Rules file exceeds the 1 MiB limit.")
         data = target.read_bytes()
+    except DataError:
+        raise
     except OSError as exc:
         raise DataError("file_not_found", "Cannot read rules file: " + str(exc)) from exc
     if len(data) > RULES_MAX_BYTES:
@@ -316,8 +321,10 @@ def _unknown_column_error(missing, columns):
     if len(missing) > MISSING_RULE_PREVIEW:
         details.append(str(len(missing) - MISSING_RULE_PREVIEW)
                        + " more rule(s) reference unknown columns")
-    head = "; ".join(details)
     prefix = ". Available columns: "
+    # Reserve room for the available-column list so the head never crowds it
+    # out of the 200-character cell budget.
+    head = clipped("; ".join(details), max(40, MESSAGE_BUDGET - len(prefix) - 40))
     return DataError("invalid_rule", head + prefix
                      + _column_preview(columns, max(32, MESSAGE_BUDGET - len(head) - len(prefix))))
 
@@ -522,19 +529,25 @@ def _looks_like_identifier(name):
 
 def propose_rules(source, args):
     strict_privacy = bool(getattr(args, "strict_privacy", False))
+    cell_chars = getattr(args, "cell_chars", 200)
+    hints = {}
     profile = tabular_profile(source, getattr(args, "max_scan_rows", 100000), top_k=20,
-                              strict_privacy=strict_privacy)
+                              strict_privacy=strict_privacy, hints=hints)
     rules = []
     truncated = bool(profile["truncated"])
     warnings = list(source.warnings)
     skipped_unique = []
-    if profile["column_names"]:
-        rules.append({"check": "required_columns", "columns": profile["column_names"]})
+    long_names = [name for name in profile["column_names"] if len(name) > cell_chars]
+    required = [name for name in profile["column_names"] if len(name) <= cell_chars]
+    if required:
+        rules.append({"check": "required_columns", "columns": required})
     scanned_rows = profile["scanned_rows"]
     if scanned_rows > 0:
         rules.append({"check": "min_rows", "value": 1})
     for column in profile["columns"]:
         name = column["name"]
+        if len(name) > cell_chars:
+            continue
         if column["null_count"] == 0 and scanned_rows > 0:
             rules.append({"column": name, "check": "not_null"})
         elif scanned_rows > 0 and column["null_rate"] < 0.5:
@@ -549,16 +562,33 @@ def propose_rules(source, args):
         numeric = column.get("numeric")
         if (not truncated and column["type"] in ("int", "float") and numeric is not None
                 and not numeric.get("redacted") and not numeric.get("strict_privacy")):
-            rules.append({"column": name, "check": "min", "value": numeric["min"]})
-            rules.append({"column": name, "check": "max", "value": numeric["max"]})
+            hint = hints.get(name, {})
+            minimum, maximum = hint.get("min"), hint.get("max")
+            if minimum is None or maximum is None:
+                minimum, maximum = numeric["min"], numeric["max"]
+            rules.append({"column": name, "check": "min", "value": minimum})
+            rules.append({"column": name, "check": "max", "value": maximum})
         if (not truncated
                 and column.get("suggested_role") == "dimension"
                 and not column["top_values_approximate"]
                 and not is_secret_name(name)
                 and not strict_privacy
                 and 1 <= column["distinct_count"] <= 20):
-            rules.append({"column": name, "check": "allowed",
-                          "values": [item["value"] for item in column["top_values"]]})
+            values = hints.get(name, {}).get("values")
+            if values is not None and any(len(value) > cell_chars for value in values):
+                warnings.append(
+                    "allowed was not proposed for " + name + ": values exceed --cell-chars and would be "
+                    "truncated in the output. Raise --cell-chars to include them.")
+            elif values is not None and any(redact(value) != value for value in values):
+                warnings.append(
+                    "allowed was not proposed for " + name + ": values would be redacted in the output. "
+                    "Inspect top_values manually.")
+            elif values is not None:
+                rules.append({"column": name, "check": "allowed", "values": values})
+            else:
+                warnings.append(
+                    "allowed was not proposed for " + name + ": frequent values exceed the 1 KiB proposal "
+                    "limit. Inspect top_values manually.")
     if truncated:
         warnings.append(
             "Only %s rows were scanned; min, max and allowed rules were omitted because unseen rows can "
@@ -568,6 +598,10 @@ def propose_rules(source, args):
         warnings.append(
             "unique was not proposed for columns that only look unique in the sample: "
             + ", ".join(skipped_unique) + ". Add it manually when the column really is a key.")
+    if long_names:
+        warnings.append(
+            "Rules for %d column(s) with names longer than --cell-chars were omitted because the output "
+            "would truncate the names. Raise --cell-chars to include them." % len(long_names))
     return {
         **source.metadata(),
         "mode": "propose",

@@ -50,8 +50,10 @@ class TestSample(CliCase):
         self.assertEqual(first["strata_count"], 2)
 
     def test_stratified_requires_valid_column(self):
-        for flags in ((), ("--col", "missing")):
-            self.invoke("sample", self.csv, "--mode", "stratified", *flags, ok=False)
+        result, _ = self.invoke("sample", self.csv, "--mode", "stratified", ok=False)
+        self.assertEqual(result["error"]["code"], "column_required")
+        result, _ = self.invoke("sample", self.csv, "--mode", "stratified", "--col", "missing", ok=False)
+        self.assertEqual(result["error"]["code"], "unknown_column")
 
     def test_short_empty_gzip_and_sqlite_samples(self):
         for mode in ("head", "tail", "random", "stratified"):

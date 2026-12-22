@@ -1,3 +1,5 @@
+import datetime
+import decimal
 import re
 import sqlite3
 import time
@@ -7,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from support import CliCase
-from lib.common import DataError
+from lib.common import DataError, quote_identifier
 from lib.query import execute_readonly, query as run_query
 from lib.source import DataSource, readonly_database
 
@@ -30,6 +32,26 @@ class TestQuery(CliCase):
         self.assertTrue(result["truncated"])
         result, _ = self.invoke("query", self.csv, "--where", "amount=null", "--select", "id")
         self.assertEqual(result["rows"], [{"id": 4}])
+
+    def test_convenience_and_identifier_errors_report_exact_codes(self):
+        empty = self.write("empty.csv", "")
+        result, _ = self.invoke("query", empty, ok=False)
+        self.assertEqual(result["error"]["code"], "empty_input")
+        ambiguous = self.write("case.csv", "a,A\n1,2\n")
+        result, _ = self.invoke("query", ambiguous, "--agg", "count", ok=False)
+        self.assertEqual(result["error"]["code"], "ambiguous_columns")
+        result, _ = self.invoke("query", self.csv, "--where", "bogus", ok=False)
+        self.assertEqual(result["error"]["code"], "invalid_filter")
+        result, _ = self.invoke("query", self.csv, "--where", "amount>null", ok=False)
+        self.assertEqual(result["error"]["code"], "invalid_filter")
+        result, _ = self.invoke("query", self.csv, "--order-by", "amount:sideways", ok=False)
+        self.assertEqual(result["error"]["code"], "invalid_order")
+        result, _ = self.invoke("query", self.csv, "--order-by", "active")
+        self.assertEqual(len(result["rows"]), 4)
+        for name in ("", "a\x00b"):
+            with self.assertRaises(DataError) as error:
+                quote_identifier(name)
+            self.assertEqual(error.exception.code, "invalid_identifier")
 
     def test_convenience_group_all_aggregates_and_alias_order(self):
         result, _ = self.invoke("query", self.csv, "--group-by", "team", "--agg", "count,sum:amount,avg:amount,min:amount,max:amount", "--order-by", "sum_amount:desc,team:asc")
@@ -541,7 +563,8 @@ class TestQuery(CliCase):
                 if 'LIMIT 0' in sql:
                     observed['view'].append(attached[0].exists())
                     return SimpleNamespace(description=[('id', None), ('name', None), ('score', None)])
-                if 'CREATE VIEW' in sql or 'PRAGMA' in sql or sql.startswith('LOAD'):
+                if ('CREATE VIEW' in sql or 'PRAGMA' in sql or sql.startswith('LOAD')
+                        or sql.startswith('SET')):
                     return SimpleNamespace(description=[])
                 observed['execute'].append(attached[0].exists())
                 return Cursor()
@@ -606,6 +629,316 @@ class TestQuery(CliCase):
                 self.assertEqual(result['error']['code'], 'encoding_error')
                 self.assertIn('DuckDB ' + label + ' reader requires UTF-8', result['error']['message'])
                 self.assertIn('--engine sqlite', result['error']['message'])
+
+    def test_duckdb_deduplicates_names_and_serializes_temporal_values(self):
+        class FakeCursor:
+            description = [("x", None), ("x", None), ("day", None), ("amount", None), ("elapsed", None)]
+            def __init__(self):
+                self.batches = [[(1, 2, datetime.date(2026, 1, 2), decimal.Decimal("1.50"),
+                                  datetime.timedelta(days=1))], []]
+            def fetchmany(self, n):
+                return self.batches.pop(0) if self.batches else []
+
+        class FakeConn:
+            def execute(self, sql, params=None):
+                if "LIMIT 0" in sql:
+                    return SimpleNamespace(description=FakeCursor.description)
+                if ("CREATE VIEW" in sql or "PRAGMA" in sql or sql.startswith("SET")
+                        or sql.startswith("LOAD")):
+                    return SimpleNamespace(description=[])
+                return FakeCursor()
+            def close(self):
+                pass
+
+        fake = SimpleNamespace(connect=lambda path: FakeConn())
+        with patch("lib.query.importlib.import_module", return_value=fake):
+            code, result, _ = self._run_main(
+                "query", str(self.csv), "--engine", "duckdb",
+                "--sql", "SELECT 1 AS x, 2 AS x, DATE '2026-01-02' AS day, 1.50 AS amount, INTERVAL 1 DAY AS elapsed")
+        self.assertEqual(code, 0)
+        self.assertEqual(result["column_names"], ["x", "x_2", "day", "amount", "elapsed"])
+        self.assertEqual(result["rows"], [{"x": 1, "x_2": 2, "day": "2026-01-02", "amount": "1.50",
+                                           "elapsed": "1 day, 0:00:00"}])
+        # Scalar normalization is not data loss.
+        self.assertFalse(result["output_truncated"])
+
+    def test_sanitize_marks_clipped_decimal_and_interval_as_changed(self):
+        from lib.common import sanitize
+        for value in (decimal.Decimal("12345678901234567890123456789012345678"),
+                      datetime.timedelta(days=123456789)):
+            with self.subTest(value=type(value).__name__):
+                text = str(value)
+                changed = []
+                result = sanitize({"v": value}, 10, changed=changed)
+                self.assertEqual(result["v"], text[:9] + "…")
+                self.assertTrue(changed)
+                intact = []
+                self.assertEqual(sanitize({"v": value}, 1000, changed=intact), {"v": text})
+                self.assertEqual(intact, [])
+
+    def test_sanitize_marks_only_real_loss_for_bytes_and_objects(self):
+        from lib.common import sanitize
+        changed = []
+        self.assertEqual(sanitize({"v": b"\x01\x02"}, 10, changed=changed), {"v": "0102"})
+        self.assertEqual(changed, [])
+        changed = []
+        self.assertEqual(sanitize({"v": b"\x01" * 10}, 10, changed=changed), {"v": "010101010…"})
+        self.assertTrue(changed)
+
+        class Custom:
+            def __str__(self):
+                return "0123456789abcdef"
+
+        changed = []
+        self.assertEqual(sanitize({"v": Custom()}, 10, changed=changed), {"v": "012345678…"})
+        self.assertTrue(changed)
+        changed = []
+        self.assertEqual(sanitize({"v": Custom()}, 100, changed=changed), {"v": "0123456789abcdef"})
+        self.assertEqual(changed, [])
+
+    def test_duckdb_sql_guard_allows_read_functions_and_rejects_replacement_scans(self):
+        statements = []
+        class Cursor:
+            description = [("t", None)]
+            def __init__(self):
+                self.batches = [[(1,)], []]
+            def fetchmany(self, n):
+                return self.batches.pop(0) if self.batches else []
+
+        class FakeConn:
+            def execute(self, sql, params=None):
+                statements.append(sql)
+                if "LIMIT 0" in sql:
+                    return SimpleNamespace(description=[("id", None), ("set", None), ("load", None), ("call", None)])
+                if ("CREATE VIEW" in sql or "PRAGMA" in sql or sql.startswith("SET")
+                        or sql.startswith("LOAD")):
+                    return SimpleNamespace(description=[])
+                return Cursor()
+            def close(self):
+                pass
+
+        fake = SimpleNamespace(connect=lambda path: FakeConn())
+        allowed = (
+            "SELECT replace(team, 'A', 'Z') AS t FROM data",
+            "SELECT set, load, call FROM data",
+        )
+        rejected = (
+            "SELECT * FROM 'secret.csv'",
+            "SELECT * FROM data JOIN 'secret.csv' s ON 1 = 1",
+            "SELECT * FROM query('SELECT 1')",
+            "SELECT * FROM sniff_csv('other.csv')",
+            "SELECT * FROM glob('*')",
+        )
+        with patch("lib.query.importlib.import_module", return_value=fake):
+            for sql in allowed:
+                with self.subTest(sql=sql):
+                    code, result, _ = self._run_main("query", str(self.csv), "--engine", "duckdb", "--sql", sql)
+                    self.assertEqual(code, 0)
+                    self.assertIn(sql, statements)
+            for sql in rejected:
+                with self.subTest(sql=sql):
+                    code, result, _ = self._run_main("query", str(self.csv), "--engine", "duckdb", "--sql", sql)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(result["error"]["code"], "unsafe_sql")
+                    self.assertNotIn(sql, statements)
+
+    def test_duckdb_sql_guard_tokenizes_comments_literals_and_quoted_names(self):
+        from lib.query import _validate_duckdb_sql
+        allowed = (
+            "SELECT trim('x' FROM team) AS t FROM data",
+            "SELECT substring('hello' FROM 2) AS s FROM data",
+            "SELECT extract(YEAR FROM DATE '2026-01-02') AS y FROM data",
+            "SELECT * FROM /* /* nested */ */ data",
+            'SELECT * FROM "data"',
+            "SELECT * FROM `data`",
+            "SELECT `delete`, `copy` FROM data",
+            "SELECT * FROM data, (SELECT 'a', 'b' FROM data) x",
+            "SELECT * FROM data, (data d JOIN data d2 ON d.id = d2.id)",
+            "SELECT * FROM data, (FROM data SELECT id)",
+            "SELECT * FROM data, (TABLE data)",
+            "SELECT * FROM data, (DESCRIBE data)",
+            "SELECT * FROM data WHERE team = '--' AND id = 1",
+            "SELECT * FROM data ORDER BY id;",
+            "EXPLAIN SELECT * FROM data",
+            "EXPLAIN (FORMAT json) SELECT * FROM data",
+            'SELECT "delete", "copy" FROM data',
+        )
+        rejected = (
+            "SELECT * FROM data, 'secret.csv' s",
+            "SELECT '--' AS x, s.ssn FROM 'secret.csv' s",
+            "SELECT * FROM /* /* ' */ */ 'secret.csv'",
+            'SELECT * FROM "secret.csv"',
+            "SELECT * FROM `secret.csv`",
+            "SELECT * FROM `read_csv`('secret.csv')",
+            "SELECT * FROM `query`('SELECT 1')",
+            "SELECT * FROM `glob`('*')",
+            "SELECT * FROM data, $$secret.csv$$ s",
+            "SELECT * FROM data, (data JOIN 'secret.csv' ON true)",
+            "SELECT * FROM data WHERE EXISTS (SELECT 1 FROM 'secret.csv')",
+            "SELECT * FROM data, (FROM 'secret.csv')",
+            "SELECT * FROM (TABLE 'secret.csv') x",
+            "SELECT * FROM data, (SUMMARIZE 'secret.csv')",
+            "SELECT * FROM (PIVOT 'secret.csv' ON ssn) x",
+            "SELECT * FROM (DESCRIBE 'secret.csv') x",
+            'SELECT * FROM "read_csv"(\'secret.csv\')',
+            "SELECT * FROM json_execute_serialized_sql(json_serialize_sql('SELECT 1'))",
+            "SELECT * FROM parquet_full_metadata('x.parquet')",
+            "SELECT * FROM sqlite_scan('x.sqlite', 't')",
+            "EXPLAIN ANALYZE SELECT * FROM data",
+            "EXPLAIN (ANALYZE, FORMAT json) SELECT * FROM data",
+            "EXPLAIN CALL pragma_version()",
+            "EXPLAIN LOAD sqlite",
+            "SELECT 1; SELECT 2",
+            "SELECT * FROM data; DROP TABLE data",
+        )
+        for sql in allowed:
+            with self.subTest(allowed=sql):
+                _validate_duckdb_sql(sql)
+        for sql in rejected:
+            with self.subTest(rejected=sql):
+                with self.assertRaises(DataError) as caught:
+                    _validate_duckdb_sql(sql)
+                self.assertEqual(caught.exception.code, "unsafe_sql")
+
+    def test_duckdb_csv_view_uses_sqlite_header_names(self):
+        from lib.query import _duckdb_csv_view
+        path = self.write("dup3.csv", "a,a,,a\n1,2,3,4\n")
+        source = DataSource(path)
+        sql = _duckdb_csv_view("data", source, str(path).replace("'", "''"))
+        self.assertIn("names=['a', 'a_2', 'column_3', 'a_3']", sql)
+        self.assertIn("Empty/duplicate CSV headers were assigned unique names.", source.warnings)
+
+    def test_duckdb_filesystem_lock_restricts_to_input_paths(self):
+        from lib.query import _allowed_input_paths, _lock_duckdb_filesystem
+        recorded = []
+
+        class Conn:
+            def execute(self, sql, params=None):
+                recorded.append(sql)
+                return SimpleNamespace(description=[])
+
+        database = self.directory / "a.sqlite"
+        entries = _allowed_input_paths([(self.csv, False), (database, True)])
+        self.assertIn(str(database) + "-wal", entries)
+        self.assertIn(str(database) + "-shm", entries)
+        _lock_duckdb_filesystem(Conn(), entries)
+        self.assertTrue(recorded[0].startswith("SET allowed_paths=["))
+        self.assertIn(str(self.csv), recorded[0])
+        self.assertEqual(recorded[1], "SET enable_external_access=false")
+
+        class OldDuckDb:
+            def execute(self, sql, params=None):
+                raise RuntimeError("setting does not exist")
+
+        _lock_duckdb_filesystem(OldDuckDb(), entries)
+
+    def test_duckdb_multi_keeps_sqlite_snapshots_until_the_connection_closes(self):
+        from lib.query import _query_duckdb_multi
+        database = self.directory / "single.sqlite"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("CREATE TABLE users(id INTEGER, name TEXT)")
+            connection.execute("INSERT INTO users VALUES (1, 'a')")
+        compressed = self.gz(database)
+        attached, observed = [], {}
+
+        class Cursor:
+            description = [("n", None)]
+            def __init__(self):
+                self.batches = [[(1,)], []]
+            def fetchmany(self, n):
+                return self.batches.pop(0) if self.batches else []
+
+        class FakeConn:
+            def execute(self, sql, params=None):
+                if sql.startswith("ATTACH"):
+                    attached.append(Path(re.search(r"ATTACH '([^']*)'", sql).group(1)))
+                    return SimpleNamespace(description=[])
+                if "LIMIT 0" in sql:
+                    observed["view_exists"] = [item.exists() for item in attached]
+                    return SimpleNamespace(description=[("n", None)])
+                if ("CREATE VIEW" in sql or "PRAGMA" in sql or sql.startswith("SET")
+                        or sql.startswith("LOAD")):
+                    return SimpleNamespace(description=[])
+                return Cursor()
+            def close(self):
+                observed["close_exists"] = [item.exists() for item in attached]
+
+        args = SimpleNamespace(table=None, sql="SELECT count(*) AS n FROM data JOIN data_2 USING (id)",
+                               limit=10, cell_chars=200, where=None, select=None, group_by=None,
+                               agg=None, order_by=None)
+        sources = [DataSource(self.csv), DataSource(compressed)]
+        with patch("lib.query.importlib.import_module",
+                   return_value=SimpleNamespace(connect=lambda path: FakeConn())):
+            result = _query_duckdb_multi(sources, ["data", "data_2"], args)
+        self.assertEqual(result["rows"], [{"n": 1}])
+        self.assertEqual(len(attached), 1)
+        self.assertEqual(attached[0].suffix, ".sqlite")
+        self.assertEqual(observed["view_exists"], [True])
+        self.assertEqual(observed["close_exists"], [True])
+        self.assertFalse(attached[0].exists())
+
+    def test_duckdb_file_inputs_only_accept_the_data_table_name(self):
+        result, _ = self.invoke("query", self.csv, "--table", "other", ok=False)
+        self.assertEqual(result["error"]["code"], "invalid_arguments")
+        self.assertIn("--table applies only to SQLite inputs", result["error"]["message"])
+        result, _ = self.invoke("query", self.csv, "--table", "data", "--agg", "count")
+        self.assertEqual(result["rows"], [{"count": 4}])
+
+    def test_huge_integer_columns_compare_and_order_numerically(self):
+        path = self.write("huge.csv", "id,v\n1,99999999999999999999\n2,10\n3,9223372036854775809\n4,5\n")
+        result, _ = self.invoke("query", path, "--where", "v>=9", "--select", "id", "--order-by", "v:asc")
+        self.assertEqual(result["rows"], [{"id": 2}, {"id": 3}, {"id": 1}])
+        result, _ = self.invoke("query", path, "--where", "v=99999999999999999999", "--select", "id")
+        self.assertEqual(result["rows"], [{"id": 1}])
+        result, _ = self.invoke("query", path, "--agg", "min:v,max:v")
+        self.assertEqual(result["rows"], [{"min_v": 5.0, "max_v": 1e20}])
+        self.assertEqual(result["storage_types"]["v"], "TEXT")
+
+    def test_secondary_sqlite_inputs_must_contain_exactly_one_table(self):
+        two = self.directory / "two.sqlite"
+        with closing(sqlite3.connect(two)) as connection, connection:
+            connection.execute("CREATE TABLE a(x)")
+            connection.execute("CREATE TABLE b(y)")
+        result, _ = self.invoke("query", self.csv, "--also", two, "--sql", "SELECT 1", ok=False)
+        self.assertEqual(result["error"]["code"], "table_required")
+        self.assertIn("data_2", result["error"]["message"])
+        self.assertIn("--table applies only to the primary input", result["error"]["message"])
+        one = self.directory / "one.sqlite"
+        with closing(sqlite3.connect(one)) as connection, connection:
+            connection.execute("CREATE TABLE a(x)")
+            connection.execute("INSERT INTO a VALUES (1)")
+        result, _ = self.invoke("query", self.csv, "--also", one,
+                                "--sql", "SELECT (SELECT count(*) FROM data_2) AS n")
+        self.assertEqual(result["rows"], [{"n": 1}])
+
+    def test_options_that_do_not_apply_to_the_input_are_rejected(self):
+        cases = (
+            ("profile", str(self.csv), "--table", "users"),
+            ("profile", str(self.csv), "--sheet", "Sheet1"),
+            ("sample", str(self.csv), "--limit", "5"),
+            ("pii", str(self.csv), "--limit", "5"),
+            ("check", str(self.csv), "--rule", "not_null:id", "--limit", "5"),
+            ("diff", str(self.csv), str(self.csv), "--table-left", "users"),
+            ("logs", str(self.csv), "--format", "csv"),
+        )
+        for arguments in cases:
+            with self.subTest(command=arguments[0]):
+                result, _ = self.invoke(*arguments, ok=False)
+                self.assertEqual(result["error"]["code"], "invalid_arguments")
+
+    def test_readonly_database_leaves_long_scans_unbounded(self):
+        with patch("lib.source.deadline") as mocked:
+            with readonly_database(self.database()) as connection:
+                self.assertEqual(connection.execute("SELECT count(*) FROM users").fetchone()[0], 3)
+        mocked.assert_not_called()
+
+    def test_sqlite_profile_keeps_a_deadline_for_schema_counts(self):
+        from lib.profile import sqlite_profile
+        args = SimpleNamespace(table=None, limit=50, max_scan_rows=10, top_k=5, strict_privacy=False)
+        with patch("lib.profile.deadline") as mocked:
+            result = sqlite_profile(DataSource(self.database()), args)
+        self.assertTrue(mocked.called)
+        self.assertEqual(result["table_count"], 2)
 
     def test_sqlite_warning_is_handled_as_sql_error(self):
         with closing(sqlite3.connect(':memory:')) as connection:

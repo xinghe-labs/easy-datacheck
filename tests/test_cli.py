@@ -2,8 +2,10 @@ import io
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 from support import CLI
@@ -58,6 +60,58 @@ class TestCli(unittest.TestCase):
                 payload = json.loads(stdout.getvalue())
                 self.assertTrue(payload["ok"])
                 self.assertEqual(payload["optional_accelerators"], {"duckdb": {"available": False}})
+
+
+    def test_unexpected_exception_is_reported_as_structured_json(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "data.csv"
+            path.write_text("id\n1\n", encoding="utf-8")
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch("lib.cli.query", side_effect=TypeError("boom")), \
+                    redirect_stdout(stdout), redirect_stderr(stderr):
+                code = main(["query", str(path), "--agg", "count", "--json"])
+            self.assertEqual(code, 2)
+            payload = json.loads(stdout.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["error"]["code"], "internal_error")
+            self.assertIn("boom", payload["error"]["message"])
+            self.assertIn("internal_error", stderr.getvalue())
+
+    def test_keyboard_interrupt_returns_130_and_json(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "data.csv"
+            path.write_text("id\n1\n", encoding="utf-8")
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch("lib.cli.query", side_effect=KeyboardInterrupt), \
+                    redirect_stdout(stdout), redirect_stderr(stderr):
+                code = main(["query", str(path), "--agg", "count", "--json"])
+            self.assertEqual(code, 130)
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(payload["skill"], "easy-datacheck")
+            self.assertEqual(payload["command"], "query")
+            self.assertEqual(payload["error"]["code"], "interrupted")
+            self.assertIn("interrupted", stderr.getvalue())
+
+    def test_render_failure_still_emits_json(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "data.csv"
+            path.write_text("id\n1\n", encoding="utf-8")
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch("lib.cli.render", side_effect=TypeError("cannot encode")), \
+                    redirect_stdout(stdout), redirect_stderr(stderr):
+                code = main(["profile", str(path), "--json"])
+            self.assertEqual(code, 2)
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(payload["error"]["code"], "output_error")
+            self.assertIn("output_error", stderr.getvalue())
+
+    def test_doctor_rejects_unused_limit(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = main(["doctor", "--limit", "5", "--json"])
+        self.assertEqual(code, 2)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["error"]["code"], "invalid_arguments")
 
 
 if __name__ == "__main__":

@@ -4,10 +4,12 @@ import os
 import subprocess
 import sys
 import zipfile
+from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from support import CLI, CliCase
+from lib.cli import main
 
 XLSX_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 XLSX_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -257,6 +259,69 @@ class TestCheck(CliCase):
             self.assertNotIn(skipped, checks)
         self.assertTrue(any("min, max and allowed rules were omitted" in warning
                             for warning in sampled["warnings"]))
+
+    def test_propose_rules_round_trip_for_large_integers_and_long_dimensions(self):
+        long_value = "x" * 260
+        path = self.write(
+            "propose-large.csv",
+            "id,amount,label\n"
+            "1,99999999999999999999," + long_value + "\n"
+            "2,9223372036854775809,short\n"
+            "3,10," + long_value + "\n",
+        )
+        payload, _ = self.run_check(path, "--propose")
+        rules = payload["rules"]
+        bounds = {rule["column"]: rule["value"] for rule in rules if rule["check"] in ("min", "max")}
+        self.assertEqual(bounds["amount"], 99999999999999999999)
+        self.assertEqual(bounds["id"], 3)
+        self.assertNotIn("allowed", [rule["check"] for rule in rules])
+        self.assertTrue(any("allowed was not proposed for label" in warning for warning in payload["warnings"]))
+        rules_file = self.write("proposed-large.json", json.dumps(rules))
+        checked, _ = self.run_check(path, "--rules", rules_file)
+        self.assertTrue(checked["passed"])
+        self.assertEqual(checked["failed_rules"], 0)
+        wide, _ = self.run_check(path, "--propose", "--cell-chars", "512")
+        allowed = [rule for rule in wide["rules"] if rule["check"] == "allowed"]
+        self.assertEqual(len(allowed), 1)
+        self.assertIn(long_value, allowed[0]["values"])
+        wide_file = self.write("proposed-wide.json", json.dumps(wide["rules"]))
+        checked, _ = self.run_check(path, "--rules", wide_file, "--cell-chars", "512")
+        self.assertTrue(checked["passed"])
+
+    def test_propose_skips_columns_with_names_longer_than_cell_chars(self):
+        long_name = "customer_" + "x" * 30
+        path = self.write("propose-long-name.csv", long_name + ",id\nvalue,1\nother,2\n")
+        payload, _ = self.run_check(path, "--propose", "--cell-chars", "16")
+        rules = payload["rules"]
+        self.assertEqual(rules[0], {"check": "required_columns", "columns": ["id"]})
+        self.assertNotIn(long_name, json.dumps(rules))
+        self.assertTrue(any(warning.startswith("Rules for 1 col") for warning in payload["warnings"]))
+        wide, _ = self.run_check(path, "--propose")
+        self.assertIn(long_name, json.dumps(wide["rules"]))
+        wide_file = self.write("proposed-long-name.json", json.dumps(wide["rules"]))
+        checked, _ = self.run_check(path, "--rules", wide_file)
+        self.assertTrue(checked["passed"])
+        self.assertEqual(checked["failed_rules"], 0)
+
+    def test_propose_omits_redacted_allowed_values(self):
+        path = self.write(
+            "propose-redact.csv",
+            "id,label\n1,alpha\n2,alpha\n3,beta\n4,beta\n5,Bearer abcdef123\n6,Bearer abcdef123\n",
+        )
+        payload, _ = self.run_check(path, "--propose")
+        rules = payload["rules"]
+        self.assertNotIn("allowed", [rule["check"] for rule in rules])
+        self.assertTrue(any("would be redacted" in warning for warning in payload["warnings"]))
+        self.assertNotIn("Bearer [REDACTED]", json.dumps(rules))
+
+    def test_unknown_column_message_keeps_available_columns_with_long_names(self):
+        columns = "id," + ",".join("column_with_a_fairly_long_name_%02d" % index for index in range(30))
+        path = self.write("wide.csv", columns + "\n" + ",".join("1" for _ in range(31)) + "\n")
+        payload, _ = self.run_check(path, "--rule", "not_null:" + "z" * 80, "--rule", "unique:" + "q" * 80,
+                                    expected=2)
+        message = payload["error"]["message"]
+        self.assertIn("Available columns: id", message)
+        self.assertLessEqual(len(message), 200)
 
     def test_propose_conflicts_with_rule_options(self):
         path = self.write("data.csv", "id\n1\n")
@@ -524,6 +589,17 @@ class TestCheck(CliCase):
         path = self.write("data.csv", "id\n1\n")
         oversized = self.write("oversized-rules.json", "[" + " " * (1024 * 1024) + "]")
         payload, _ = self.run_check(path, "--rules", oversized, expected=2)
+        self.assertEqual(payload["error"]["code"], "resource_limit")
+
+    def test_rules_file_size_is_checked_before_reading(self):
+        path = self.write("data.csv", "id\n1\n")
+        oversized = self.write("oversized-pre-read.json", "[" + " " * (1024 * 1024) + "]")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch("lib.check.Path.read_bytes", side_effect=AssertionError("rules file was read")), \
+                redirect_stdout(stdout), redirect_stderr(stderr):
+            code = main(["check", str(path), "--rules", str(oversized), "--json"])
+        self.assertEqual(code, 2)
+        payload = json.loads(stdout.getvalue())
         self.assertEqual(payload["error"]["code"], "resource_limit")
 
     def test_required_columns_row_bounds_and_truncation(self):

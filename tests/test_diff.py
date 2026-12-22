@@ -322,6 +322,27 @@ class TestDiff(CliCase):
         self.assertFalse(payload['drift_sample_insufficient'])
         self.assertEqual(run.stderr, '')
 
+    def test_fail_on_drift_moderate_threshold(self):
+        left = self.write('l_moderate.csv', 'id,region\n' + ''.join('%d,A\n' % i for i in range(140))
+                          + ''.join('%d,B\n' % i for i in range(140, 200)))
+        right = self.write('r_moderate.csv', 'id,region\n' + ''.join('%d,A\n' % i for i in range(100))
+                           + ''.join('%d,B\n' % i for i in range(100, 200)))
+        payload, run = self.run_diff(left, right, '--ignore-columns', 'id', '--fail-on-drift', 'moderate', expected=1)
+        self.assertEqual(payload['drift_severity'], 'moderate')
+        self.assertTrue(payload['drift_detected'])
+        self.assertFalse(payload['drift_sample_insufficient'])
+        self.assertIn('"ok":true', run.stdout)
+        self.assertEqual(run.stderr, '')
+        entry, = payload['distribution_drift']
+        self.assertEqual(entry['column'], 'region')
+        self.assertEqual(entry['severity'], 'moderate')
+        self.assertGreaterEqual(entry['psi'], 0.1)
+        self.assertLess(entry['psi'], 0.25)
+        payload, run = self.run_diff(left, right, '--ignore-columns', 'id', '--fail-on-drift', 'major')
+        self.assertEqual(payload['drift_severity'], 'moderate')
+        self.assertTrue(payload['drift_detected'])
+        self.assertEqual(run.stderr, '')
+
     def test_drift_insufficient_sample_is_not_reported_as_drift(self):
         left = self.write('l_tiny.csv', 'id,region\n1,A\n2,A\n3,A\n')
         right = self.write('r_tiny.csv', 'id,region\n1,B\n2,C\n3,D\n')

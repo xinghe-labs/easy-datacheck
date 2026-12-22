@@ -3,6 +3,7 @@ import datetime
 import decimal
 import json
 import io
+import re
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -342,6 +343,78 @@ class TestFormats(CliCase):
         self.assertEqual(result["table_profile"]["row_count"], 3)
         result, _ = self.invoke("query", self.gz(database), "--sql", "SELECT count(*) n FROM users")
         self.assertEqual(result["rows"], [{"n": 3}])
+
+    def test_compressed_sqlite_early_abort_releases_the_snapshot(self):
+        compressed = self.gz(self.database())
+        result, _ = self.invoke("profile", compressed, "--table", "users", "--max-scan-rows", "2")
+        self.assertEqual(result["table_profile"]["scanned_rows"], 2)
+        self.assertTrue(result["table_profile"]["truncated"])
+        self.assertEqual(list(self.directory.glob("easy-datacheck-*")), [])
+        result, _ = self.invoke("check", compressed, "--table", "users", "--rule", "not_null:id",
+                                "--max-scan-rows", "1")
+        self.assertEqual(result["scanned_rows"], 1)
+        self.assertEqual(list(self.directory.glob("easy-datacheck-*")), [])
+        self.invoke("pii", compressed, "--table", "users", "--max-scan-rows", "1")
+        self.assertEqual(list(self.directory.glob("easy-datacheck-*")), [])
+        self.invoke("query", compressed, "--sql", "SELECT * FROM users LIMIT 1")
+        self.assertEqual(list(self.directory.glob("easy-datacheck-*")), [])
+
+    def test_parquet_gz_extracts_a_bounded_snapshot_and_cleans_up(self):
+        from lib.source import DataSource
+        path = self.gz(self.write("data.parquet", "fake-parquet-bytes"))
+        seen = {}
+
+        class Cursor:
+            description = [("id", None)]
+
+            def __init__(self):
+                self.batches = [[(1,), (2,)], []]
+
+            def fetchmany(self, n):
+                return self.batches.pop(0) if self.batches else []
+
+            def close(self):
+                pass
+
+        class Connection:
+            def execute(self, sql, parameters=None):
+                match = re.search(r"read_parquet\('([^']*)'\)", sql)
+                if match:
+                    seen["path"] = Path(match.group(1))
+                    seen["exists_during"] = seen["path"].exists()
+                return Cursor()
+
+            def close(self):
+                seen["exists_at_close"] = seen["path"].exists()
+
+        fake = SimpleNamespace(connect=lambda path: Connection())
+        with patch("lib.source.importlib.import_module", return_value=fake):
+            rows = list(DataSource(path).rows())
+        self.assertEqual(rows, [{"id": 1}, {"id": 2}])
+        self.assertTrue(seen["path"].name.endswith(".parquet"))
+        self.assertNotEqual(seen["path"], path.resolve())
+        self.assertTrue(seen["exists_during"])
+        self.assertTrue(seen["exists_at_close"])
+        self.assertFalse(seen["path"].exists())
+
+    def test_parquet_read_errors_are_structured_input_errors(self):
+        from lib.common import DataError
+        from lib.source import DataSource
+        path = self.write("bad.parquet", "not parquet")
+
+        class Connection:
+            def execute(self, sql, parameters=None):
+                raise RuntimeError("Invalid Input Error: no magic bytes found")
+
+            def close(self):
+                pass
+
+        fake = SimpleNamespace(connect=lambda path: Connection())
+        with patch("lib.source.importlib.import_module", return_value=fake):
+            with self.assertRaises(DataError) as error:
+                list(DataSource(path).rows())
+        self.assertEqual(error.exception.code, "input_error")
+        self.assertIn("no magic bytes found", str(error.exception))
 
     def test_utf16_bom_csv_tsv_and_gzip(self):
         for name, content in (("u16.csv", "id,name\n1,中文\n2,other\n"),
