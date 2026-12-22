@@ -33,11 +33,8 @@ def _numeric_value(value):
     if isinstance(value, str):
         kind, parsed = typed(value)
         if kind in ("int", "float"):
-            try:
-                number = float(parsed)
-            except (OverflowError, ValueError):
-                return None
-            return number if math.isfinite(number) else None
+            # typed() only reports int/float for values that convert to a finite float.
+            return float(parsed)
     return None
 
 

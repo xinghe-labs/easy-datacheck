@@ -1,5 +1,7 @@
 from support import CliCase
 import math
+import sqlite3
+from contextlib import closing
 
 from lib.common import value_shape
 from lib.profile import ColumnStats, DISTINCT_CAP, FREQUENCY_CAP, NUMERIC_SAMPLE, dedup_key
@@ -259,3 +261,71 @@ class TestProfile(CliCase):
         self.assertEqual(tables["users"]["indexes"][0]["columns"], ["score"])
         self.assertEqual(result["table_profile"]["scanned_rows"], 3)
         self.assertEqual(path.read_bytes(), before)
+
+    def test_dedup_key_digests_structured_values(self):
+        digest = dedup_key("mixed", {"b": 1, "a": 2})
+        self.assertEqual(digest[0], "mixed")
+        self.assertEqual(len(digest[1]), 32)
+        self.assertEqual(digest, dedup_key("mixed", {"a": 2, "b": 1}))
+        self.assertNotEqual(digest, dedup_key("mixed", {"a": 1, "b": 2}))
+        self.assertEqual(dedup_key("list", [1, [2, 3]]), dedup_key("list", [1, [2, 3]]))
+
+    def test_frequency_heap_rebuild_keeps_entries_bounded(self):
+        column = ColumnStats("v")
+        for index in range(FREQUENCY_CAP):
+            column.add("k" + str(index))
+        for _ in range(900):
+            column.add("hot")
+        self.assertEqual(len(column.frequencies), FREQUENCY_CAP)
+        # Without the rebuild the heap would hold one entry per add (1156 > 1024).
+        self.assertLess(len(column.heap), FREQUENCY_CAP * 4)
+        result = column.result(FREQUENCY_CAP + 900, 1)
+        self.assertEqual(result["top_values"][0], {"value": "hot", "count": 901, "max_count_error": 1})
+
+    def test_pop_least_falls_back_when_heap_has_no_valid_entry(self):
+        column = ColumnStats("v")
+        column.frequencies = {"only": ["only", 2, 0]}
+        column.heap = [(1, 1, "stale")]
+        self.assertEqual(column._pop_least(), "only")
+
+    def test_shape_frequency_evicts_least_common_shape(self):
+        column = ColumnStats("shape")
+        punctuation = "".join(chr(code) for code in range(33, 127) if not chr(code).isalnum())
+        self.assertEqual(len(punctuation), 32)
+        for index in range(300):
+            first, second = divmod(index, 32)
+            column.add(punctuation[first] + punctuation[second])
+        self.assertEqual(len(column.shapes), FREQUENCY_CAP)
+        self.assertEqual(sum(column.shapes.values()), 300)
+        self.assertEqual(max(column.shapes.values()), 2)
+        self.assertEqual(len(column.result(300, 5)["top_shapes"]), 5)
+
+    def test_sqlite_table_exceeding_256_columns_is_resource_limit(self):
+        path = self.directory / "wide.db"
+        with closing(sqlite3.connect(path)) as connection, connection:
+            connection.execute("CREATE TABLE wide (%s)" % ",".join("c%d" % index for index in range(257)))
+        result, _ = self.invoke("profile", path, ok=False)
+        self.assertEqual(result["error"]["code"], "resource_limit")
+        self.assertIn("Table exceeds the 256-column limit", result["error"]["message"])
+
+    def test_sqlite_index_limit_and_strict_privacy_flag(self):
+        path = self.directory / "indexed.db"
+        with closing(sqlite3.connect(path)) as connection, connection:
+            connection.execute("CREATE TABLE t (a TEXT, b INTEGER, c TEXT)")
+            connection.execute("INSERT INTO t VALUES ('x', 1, 'p'), ('y', 2, 'q')")
+            connection.execute("CREATE INDEX t_a ON t(a)")
+            connection.execute("CREATE INDEX t_b ON t(b)")
+            connection.execute("CREATE INDEX t_c ON t(c)")
+        result, _ = self.invoke("profile", path, "--limit", "1", "--strict-privacy", "--table", "t")
+        self.assertTrue(result["strict_privacy"])
+        table = result["tables"][0]
+        self.assertEqual(table["name"], "t")
+        self.assertTrue(table["indexes_truncated"])
+        self.assertEqual(len(table["indexes"]), 1)
+        table_profile = result["table_profile"]
+        self.assertTrue(table_profile["strict_privacy"])
+        self.assertEqual(table_profile["row_count"], 2)
+        columns = {column["name"]: column for column in table_profile["columns"]}
+        for column in columns.values():
+            self.assertTrue(all(item["value"] == "[STRICT_PRIVACY]" for item in column["top_values"]))
+        self.assertEqual(columns["b"]["numeric"], {"count": 2, "strict_privacy": True})

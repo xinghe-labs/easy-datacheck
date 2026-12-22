@@ -26,6 +26,7 @@ FORMATS = {".csv": "csv", ".tsv": "tsv", ".jsonl": "jsonl", ".ndjson": "jsonl",
            ".json": "json", ".sqlite": "sqlite", ".db": "sqlite", ".log": "log", ".txt": "log",
            ".parquet": "parquet", ".xlsx": "xlsx"}
 XLSX_ENTRY_LIMIT = 64 * 1024 * 1024
+SNAPSHOT_LIMIT = 512 * 1024 * 1024
 
 
 def detect_format(path):
@@ -147,7 +148,7 @@ def sqlite_snapshot_path(path):
                 if not chunk:
                     break
                 size += len(chunk)
-                if size > 512 * 1024 * 1024:
+                if size > SNAPSHOT_LIMIT:
                     raise DataError("resource_limit", "Compressed SQLite exceeds the 512 MiB snapshot limit.")
                 dst.write(chunk)
         yield target
@@ -169,7 +170,7 @@ def parquet_path(path):
                 if not chunk:
                     break
                 size += len(chunk)
-                if size > 512 * 1024 * 1024:
+                if size > SNAPSHOT_LIMIT:
                     raise DataError("resource_limit", "Compressed Parquet exceeds the 512 MiB snapshot limit.")
                 dst.write(chunk)
         yield target

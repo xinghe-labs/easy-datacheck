@@ -507,3 +507,79 @@ class TestDiff(CliCase):
         self.assertEqual(payload['rows_changed_count'], 1)
         leftovers = glob.glob(os.path.join(os.environ.get('TEMP', ''), 'easy-datacheck-keys-*.sqlite'))
         self.assertEqual(leftovers, [])
+
+    def test_float_tolerance_handles_json_numbers_and_booleans(self):
+        left = self.write('float-left.jsonl',
+                          '{"id":1,"amount":10.0,"flag":true}\n{"id":2,"amount":20,"flag":true}\n')
+        right = self.write('float-right.jsonl',
+                           '{"id":1,"amount":10.05,"flag":false}\n{"id":2,"amount":25.0,"flag":true}\n')
+        # Tolerance 2.0 absorbs 10.0 vs 10.05 and would also absorb true vs false (1.0)
+        # if booleans were compared numerically; only a tolerance above 1.0 can tell.
+        result, _ = self.invoke('diff', left, right, '--key', 'id', '--float-tol', '2.0', '--limit', '10')
+        self.assertEqual(result['rows_changed_count'], 2)
+        changed = {row['key']: row['changed_columns'] for row in result['rows_changed']}
+        self.assertEqual(changed, {1: ['flag'], 2: ['amount']})
+
+    def test_float_tolerance_handles_integers_beyond_float_range(self):
+        left = self.write('huge-left.jsonl', '{"id":1,"big":' + '9' * 400 + '}\n')
+        right = self.write('huge-right.jsonl', '{"id":1,"big":' + '8' * 400 + '}\n')
+        result, _ = self.invoke('diff', left, right, '--key', 'id', '--float-tol', '0.1')
+        self.assertEqual(result['rows_changed_count'], 1)
+        self.assertEqual(result['rows_changed'][0]['changed_columns'], ['big'])
+
+    def test_header_only_input_keeps_its_columns_in_the_schema_diff(self):
+        left = self.write('header-left.csv', 'id,a,b\n')
+        right = self.write('header-right.csv', 'id,a\n1,2\n')
+        result, _ = self.invoke('diff', left, right)
+        self.assertEqual(result['left_rows'], 0)
+        self.assertEqual(result['right_rows'], 1)
+        self.assertEqual(result['columns_removed'], ['b'])
+        self.assertEqual(result['columns_added'], [])
+
+    def test_constant_numeric_column_falls_back_without_reporting_drift(self):
+        left = self.write('constant-left.csv', 'amount\n' + '5\n' * 100)
+        right = self.write('constant-right.csv', 'amount\n' + '5\n' * 100)
+        result, _ = self.invoke('diff', left, right, '--drift')
+        self.assertEqual(result['drift_severity'], 'none')
+        self.assertFalse(result['drift_detected'])
+        self.assertFalse(result['drift_sample_insufficient'])
+        self.assertEqual(result['distribution_drift'], [])
+
+    def test_column_empty_on_one_side_marks_drift_insufficient(self):
+        left = self.write('null-drift-left.csv', 'id,v\n1,\n2,\n')
+        right = self.write('null-drift-right.csv', 'id,v\n1,a\n2,b\n')
+        result, _ = self.invoke('diff', left, right, '--drift', '--ignore-columns', 'id')
+        self.assertEqual(result['drift_severity'], 'insufficient_sample')
+        self.assertTrue(result['drift_sample_insufficient'])
+        self.assertFalse(result['drift_detected'])
+        self.assertEqual(result['distribution_drift'], [])
+
+    def test_numeric_drift_returns_none_without_samples(self):
+        from lib.diff import _new_stats, _numeric_drift
+
+        # A column typed as "number" always records a sample through the CLI,
+        # so the empty-sample guard is exercised directly.
+        empty = _new_stats()
+        sampled = _new_stats()
+        sampled['numeric_sample'].append(1.0)
+        self.assertIsNone(_numeric_drift('amount', empty, sampled))
+        self.assertIsNone(_numeric_drift('amount', sampled, empty))
+
+    def test_key_store_close_ignores_temp_file_removal_failures(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from lib.diff import diff_sources
+        from lib.source import DataSource
+
+        left = self.write('remove-left.jsonl', '{"id":1,"v":"a"}\n')
+        right = self.write('remove-right.jsonl', '{"id":1,"v":"b"}\n')
+        args = SimpleNamespace(key='id', max_scan_rows=10, limit=10, cell_chars=200)
+        with patch('lib.diff.DIFF_BYTES', 1), \
+                patch('lib.diff.tempfile.tempdir', str(self.directory)), \
+                patch('lib.diff.os.remove', side_effect=OSError('file is busy')) as remove:
+            result = diff_sources(DataSource(left), DataSource(right), args)
+        self.assertEqual(result['key_store'], 'disk')
+        self.assertEqual(result['rows_changed_count'], 1)
+        self.assertEqual(result['rows_changed'][0]['changed_columns'], ['v'])
+        self.assertEqual(remove.call_count, 1)

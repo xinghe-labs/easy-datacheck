@@ -5,7 +5,7 @@ import sys
 
 from support import CLI, CliCase
 
-from lib.pii import _cn_id_valid, _iban_valid, _luhn_valid
+from lib.pii import _cn_id_valid, _iban_valid, _luhn_valid, _mask_value, is_pii_column
 
 
 class TestPii(CliCase):
@@ -291,3 +291,74 @@ class TestPii(CliCase):
         self.assertEqual(payload["scanned_rows"], 2)
         self.assertFalse(payload["truncated"])
         self.assertEqual(self.finding(payload, "email", "email")["count"], 2)
+
+    def test_validator_and_column_helpers_reject_out_of_range_inputs(self):
+        # Luhn-valid numbers just outside the 13-19 digit range are rejected; in-range ones accepted.
+        self.assertFalse(_luhn_valid("411111111117"))
+        self.assertTrue(_luhn_valid("4111111111127"))
+        self.assertFalse(_luhn_valid("41111111111241111118"))
+        self.assertTrue(_luhn_valid("4111111111124111115"))
+        # Checksum-valid IBANs just outside the 15-34 character range are rejected; in-range ones accepted.
+        self.assertFalse(_iban_valid("GB57WEST123456"))
+        self.assertTrue(_iban_valid("GB25WEST1234567"))
+        self.assertFalse(_iban_valid("GB68WEST1234567890WEST1234567890WES"))
+        self.assertTrue(_iban_valid("GB28WEST1234567890WEST1234567890WE"))
+        self.assertFalse(_iban_valid("not-an-iban"))
+        self.assertTrue(is_pii_column("customer_phone_primary"))
+        self.assertTrue(is_pii_column("user_email"))
+        self.assertFalse(is_pii_column("order_id"))
+
+    def test_mask_value_fallbacks_for_short_or_unknown_values(self):
+        self.assertEqual(_mask_value("iban", "GB82"), "****")
+        self.assertEqual(_mask_value("cn_id", "12345678"), "****")
+        self.assertEqual(_mask_value("phone", "123"), "****")
+        self.assertEqual(_mask_value("phone", "1234567"), "****4567")
+        self.assertEqual(_mask_value("ipv4", "10.0.0"), "x.x.*.*")
+        self.assertEqual(_mask_value("unknown", "secret"), "***")
+
+    def test_phone_inside_an_email_is_not_detected_separately(self):
+        path = self.write("overlap.log", "2026-01-01 ERROR user13812345678@example.com failed\n")
+        payload, run = self.run_pii(path)
+        self.assertEqual(payload["pii_type_counts"], {"email": 1})
+        self.assertEqual(self.finding(payload, "email")["examples"],
+                         [{"line": 1, "masked": "u***@example.com"}])
+        self.assertNotIn("13812345678", run.stdout)
+
+    def test_phone_column_requires_plausible_digit_lengths(self):
+        path = self.write("short-phones.csv", "phone\n+1234567\n12345\n1234567890123456\n")
+        payload, run = self.run_pii(path)
+        self.assertEqual(payload["pii_columns"], ["phone"])
+        self.assertEqual(payload["pii_type_counts"], {"phone": 1})
+        item = self.finding(payload, "phone", "phone")
+        self.assertEqual(item["count"], 1)
+        self.assertEqual(item["examples"], [{"row": 1, "masked": "****4567"}])
+        self.assertNotIn("+1234567", run.stdout)
+        self.assertNotIn("1234567890123456", run.stdout)
+
+    def test_null_cells_are_skipped_and_header_only_files_keep_pii_columns(self):
+        path = self.write("nulls.jsonl", json.dumps({"email": None, "note": "alice@example.com"}) + "\n")
+        payload, _ = self.run_pii(path)
+        self.assertEqual(payload["pii_columns"], ["email"])
+        self.assertEqual(payload["pii_type_counts"], {"email": 1})
+        self.assertEqual([item["column"] for item in payload["findings"]], ["note"])
+        self.assertEqual(self.finding(payload, "email", "note")["examples"],
+                         [{"row": 1, "masked": "a***@example.com"}])
+
+        header_only = self.write("header-only.csv", "full_name,phone,email\n")
+        payload, _ = self.run_pii(header_only)
+        self.assertTrue(payload["has_pii"])
+        self.assertEqual(payload["pii_columns"], ["email", "full_name", "phone"])
+        self.assertEqual(payload["scanned_rows"], 0)
+        self.assertEqual(payload["findings"], [])
+
+    def test_log_scan_cap_truncates_after_the_row_limit(self):
+        path = self.write("two-emails.log", "alice@example.com\nbob@example.org\n")
+        payload, _ = self.run_pii(path, "--max-scan-rows", "1")
+        self.assertEqual(payload["scanned_rows"], 1)
+        self.assertTrue(payload["truncated"])
+        self.assertEqual(payload["pii_type_counts"], {"email": 1})
+        self.assertEqual(self.finding(payload, "email")["examples"],
+                         [{"line": 1, "masked": "a***@example.com"}])
+        payload, _ = self.run_pii(path, "--max-scan-rows", "2")
+        self.assertEqual(payload["scanned_rows"], 2)
+        self.assertFalse(payload["truncated"])

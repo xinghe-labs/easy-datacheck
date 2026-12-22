@@ -4,7 +4,10 @@ import decimal
 import json
 import io
 import re
+import sqlite3
+import sys
 import zipfile
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -14,6 +17,31 @@ from support import CliCase
 XLSX_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 XLSX_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 XLSX_PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+
+def xlsx_from_parts(parts):
+    """Build an XLSX zip from an ordered mapping of archive part names to XML text."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, content in parts.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+def xlsx_workbook(sheets):
+    return ('<?xml version="1.0"?><workbook xmlns="%s" xmlns:r="%s"><sheets>%s</sheets></workbook>'
+            % (XLSX_MAIN, XLSX_REL, sheets))
+
+
+def xlsx_relationships(pairs):
+    return ('<?xml version="1.0"?><Relationships xmlns="%s">%s</Relationships>' % (XLSX_PKG_REL, "".join(
+        '<Relationship Id="%s" Type="%s/worksheet" Target="%s"/>' % (identifier, XLSX_REL, target)
+        for identifier, target in pairs)))
+
+
+def xlsx_sheet(rows):
+    return ('<?xml version="1.0"?><worksheet xmlns="%s"><sheetData>%s</sheetData></worksheet>'
+            % (XLSX_MAIN, rows))
 
 
 def xlsx_bytes(sheets, shared=None):
@@ -359,6 +387,25 @@ class TestFormats(CliCase):
         self.invoke("query", compressed, "--sql", "SELECT * FROM users LIMIT 1")
         self.assertEqual(list(self.directory.glob("easy-datacheck-*")), [])
 
+    def test_compressed_sqlite_and_parquet_snapshot_limit(self):
+        from lib.common import DataError
+        from lib.source import SNAPSHOT_LIMIT, parquet_path, sqlite_snapshot_path
+
+        database = self.gz(self.database())
+        parquet = self.gz(self.write("big.parquet", "x" * 100))
+        with patch("lib.source.SNAPSHOT_LIMIT", 10):
+            with self.assertRaises(DataError) as error:
+                with sqlite_snapshot_path(database):
+                    pass
+            self.assertEqual(error.exception.code, "resource_limit")
+            self.assertIn("Compressed SQLite exceeds the 512 MiB snapshot limit.", str(error.exception))
+            with self.assertRaises(DataError) as error:
+                with parquet_path(parquet):
+                    pass
+            self.assertEqual(error.exception.code, "resource_limit")
+            self.assertIn("Compressed Parquet exceeds the 512 MiB snapshot limit.", str(error.exception))
+        self.assertEqual(SNAPSHOT_LIMIT, 512 * 1024 * 1024)
+
     def test_parquet_gz_extracts_a_bounded_snapshot_and_cleans_up(self):
         from lib.source import DataSource
         path = self.gz(self.write("data.parquet", "fake-parquet-bytes"))
@@ -567,3 +614,316 @@ class TestFormats(CliCase):
         self.assertEqual(diffed["left_rows"], 3)
         self.assertEqual(diffed["right_rows"], 3)
         self.assertEqual(diffed["rows_changed_count"], 0)
+
+    def test_parquet_value_converts_nested_dates_durations_and_bytes(self):
+        from lib.source import _parquet_value
+        value = {"day": datetime.date(2024, 1, 2), "items": [1, (b"\x00\xff",)],
+                 "elapsed": datetime.timedelta(seconds=90)}
+        self.assertEqual(_parquet_value(value),
+                         {"day": "2024-01-02", "items": [1, ["00ff"]], "elapsed": "0:01:30"})
+        self.assertEqual(_parquet_value(b"\x01\xff"), "01ff")
+        self.assertEqual(_parquet_value(None), None)
+
+    def test_encoding_error_for_bytes_outside_utf8_utf16_and_gb18030(self):
+        path = self.write("binary.csv", b"id\n\xff\xff\n")
+        result, _ = self.invoke("profile", path, ok=False)
+        self.assertEqual(result["error"]["code"], "encoding_error")
+        self.assertIn("GB18030", result["error"]["message"])
+
+    def test_table_names_rejects_more_than_10000_tables(self):
+        from lib.common import DataError
+        from lib.source import table_names
+
+        class HugeSchema:
+            def execute(self, sql):
+                return self
+
+            def fetchmany(self, limit):
+                return [("t%d" % index, "table") for index in range(limit)]
+
+        with self.assertRaises(DataError) as error:
+            table_names(HugeSchema())
+        self.assertEqual(error.exception.code, "resource_limit")
+        self.assertIn("10000-table", str(error.exception))
+
+    def test_json_values_oversized_record_is_resource_limit(self):
+        from lib.common import DataError, MAX_RECORD
+        from lib.source import json_values
+
+        class Oversized:
+            def __init__(self):
+                self.chunks = ['["', "a" * (MAX_RECORD + 32768 + 1)]
+
+            def read(self, size=-1):
+                return self.chunks.pop(0) if self.chunks else ""
+
+        with self.assertRaises(DataError) as error:
+            list(json_values(Oversized()))
+        self.assertEqual(error.exception.code, "resource_limit")
+        self.assertIn("4 MiB", str(error.exception))
+
+    def test_invalid_json_array_trailing_content_and_missing_comma(self):
+        for content, message in (("[] trailing", "Unexpected content after JSON array"),
+                                 ("[1 2]", "Expected comma or closing bracket")):
+            with self.subTest(content=content):
+                result, _ = self.invoke("profile", self.write("syntax.json", content), ok=False)
+                self.assertEqual(result["error"]["code"], "invalid_json")
+                self.assertIn(message, result["error"]["message"])
+
+    def test_xlsx_missing_and_malformed_parts_are_structured(self):
+        valid_workbook = {"xl/workbook.xml": xlsx_workbook('<sheet name="S" sheetId="1" r:id="rId1"/>'),
+                          "xl/_rels/workbook.xml.rels": xlsx_relationships((("rId1", "worksheets/sheet1.xml"),))}
+        cases = (
+            ("missing.xlsx", {"xl/worksheets/sheet1.xml": xlsx_sheet("")}, "invalid_xlsx",
+             "Missing XLSX archive part: xl/workbook.xml"),
+            ("bad-workbook.xlsx", {"xl/workbook.xml": "<workbook"}, "invalid_xlsx",
+             "Malformed XLSX XML in xl/workbook.xml"),
+            ("bad-sheet.xlsx", dict(valid_workbook, **{"xl/worksheets/sheet1.xml": "<worksheet><sheetData>"}),
+             "invalid_xlsx", "Malformed XLSX worksheet XML in xl/worksheets/sheet1.xml"),
+            ("empty-workbook.xlsx", {"xl/workbook.xml": xlsx_workbook("")}, "empty_input",
+             "Workbook has no worksheets."),
+        )
+        for name, parts, code, message in cases:
+            with self.subTest(name=name):
+                result, _ = self.invoke("profile", self.write(name, xlsx_from_parts(parts)), ok=False)
+                self.assertEqual(result["error"]["code"], code)
+                self.assertIn(message, result["error"]["message"])
+
+    def test_xlsx_target_normalization_nameless_and_default_sheets(self):
+        parts = {
+            "xl/workbook.xml": xlsx_workbook(
+                '<sheet sheetId="0"/>'
+                '<sheet name="Rooted" sheetId="1" r:id="rId1"/>'
+                '<sheet name="Relative" sheetId="2" r:id="rId2"/>'
+                '<sheet name="Defaulted" sheetId="3"/>'),
+            "xl/_rels/workbook.xml.rels": xlsx_relationships((
+                ("rId1", "/xl/worksheets/sheet1.xml"),
+                ("rId2", "../xl/./worksheets/sheet2.xml"),
+            )),
+            "xl/worksheets/sheet1.xml": xlsx_sheet(
+                '<row r="1"><c r="A1" t="inlineStr"><is><t>h</t></is></c></row>'
+                '<row r="2"><c r="A2"><v>1</v></c></row>'),
+            "xl/worksheets/sheet2.xml": xlsx_sheet(
+                '<row r="1"><c r="A1" t="inlineStr"><is><t>h</t></is></c></row>'
+                '<row r="2"><c r="A2"><v>2</v></c></row>'),
+            "xl/worksheets/sheet3.xml": xlsx_sheet(
+                '<row r="1"><c r="A1" t="inlineStr"><is><t>h</t></is></c></row>'
+                '<row r="2"><c r="A2"><v>3</v></c></row>'),
+        }
+        path = self.write("targets.xlsx", xlsx_from_parts(parts))
+        result, _ = self.invoke("profile", path)
+        self.assertEqual(result["sheets"], ["Rooted", "Relative", "Defaulted"])
+        self.assertEqual(result["sheet"], "Rooted")
+        self.assertEqual(result["columns"][0]["top_values"][0]["value"], "1")
+        for name, expected in (("Rooted", 1), ("Relative", 2), ("Defaulted", 3)):
+            with self.subTest(sheet=name):
+                sample, _ = self.invoke("sample", path, "--sheet", name, "--n", "5")
+                self.assertEqual(sample["rows"], [{"h": expected}])
+
+    def test_xlsx_cell_variant_values(self):
+        variants = xlsx_sheet(
+            '<row r="1">'
+            '<c r="A1" t="inlineStr"><is><t>a</t></is></c><c r="B1" t="inlineStr"><is><t>b</t></is></c>'
+            '<c r="C1" t="inlineStr"><is><t>c</t></is></c><c r="D1" t="inlineStr"><is><t>d</t></is></c>'
+            '<c r="E1" t="inlineStr"><is><t>e</t></is></c><c r="F1" t="inlineStr"><is><t>f</t></is></c>'
+            '<c r="G1" t="inlineStr"><is><t>g</t></is></c><c r="H1" t="inlineStr"><is><t>h</t></is></c>'
+            '<c r="I1" t="inlineStr"><is><t>i</t></is></c></row>'
+            '<row r="2"><c r="A2" t="inlineStr"/><c r="B2"><v/></c><c r="C2"><v>abc</v></c>'
+            '<c r="D2"><v>12abc</v></c><c r="E2" t="s"/><c r="F2" t="s"><v>x</v></c>'
+            '<c r="G2" t="b"><v>maybe</v></c><c r="H2" t="d"><v>2024-01-02</v></c>'
+            '<other/><c r="J2"><v>5</v></c></row>'
+            '<row r="3"><c><v>7</v></c><c t="inlineStr"><is><t>z</t></is></c></row>')
+        parts = {
+            "xl/workbook.xml": xlsx_workbook('<sheet name="S" sheetId="1" r:id="rId1"/>'),
+            "xl/_rels/workbook.xml.rels": xlsx_relationships((("rId1", "worksheets/sheet1.xml"),)),
+            "xl/worksheets/sheet1.xml": variants,
+        }
+        path = self.write("variants.xlsx", xlsx_from_parts(parts))
+        sample, _ = self.invoke("sample", path, "--n", "10", "--cell-chars", "8192")
+        self.assertEqual(sample["rows"], [
+            {"a": "", "b": None, "c": "abc", "d": "12abc", "e": None, "f": None,
+             "g": None, "h": "2024-01-02", "i": None},
+            {"a": 7, "b": "z", "c": None, "d": None, "e": None, "f": None,
+             "g": None, "h": None, "i": None},
+        ])
+        self.assertEqual(sample["cells_truncated"], 1)
+
+    def test_xlsx_number_falls_back_to_text(self):
+        from lib.source import _xlsx_number
+        self.assertEqual(_xlsx_number("42"), 42)
+        self.assertEqual(_xlsx_number("12abc"), "12abc")
+        self.assertEqual(_xlsx_number("1e999"), "1e999")
+        self.assertIsNone(_xlsx_number("  "))
+        digits = "1" * 5000
+        if hasattr(sys, "set_int_max_str_digits"):
+            previous = sys.get_int_max_str_digits()
+            sys.set_int_max_str_digits(640)
+            try:
+                self.assertEqual(_xlsx_number(digits), digits)
+            finally:
+                sys.set_int_max_str_digits(previous)
+
+    def test_xlsx_column_reference_beyond_256_columns_is_resource_limit(self):
+        parts = {
+            "xl/workbook.xml": xlsx_workbook('<sheet name="S" sheetId="1" r:id="rId1"/>'),
+            "xl/_rels/workbook.xml.rels": xlsx_relationships((("rId1", "worksheets/sheet1.xml"),)),
+            "xl/worksheets/sheet1.xml": xlsx_sheet(
+                '<row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c></row>'
+                '<row r="2"><c r="IW2"><v>9</v></c></row>'),
+        }
+        path = self.write("wide-sheet.xlsx", xlsx_from_parts(parts))
+        result, _ = self.invoke("profile", path, ok=False)
+        self.assertEqual(result["error"]["code"], "resource_limit")
+        self.assertIn("256-column", result["error"]["message"])
+
+    def test_xlsx_local_header_mismatch_reports_unreadable_workbook(self):
+        parts = {
+            "xl/workbook.xml": xlsx_workbook('<sheet name="S" sheetId="1" r:id="rId1"/>'),
+            "xl/_rels/workbook.xml.rels": xlsx_relationships((("rId1", "worksheets/sheet1.xml"),)),
+            "xl/worksheets/sheet1.xml": xlsx_sheet(
+                '<row r="1"><c r="A1"><v>1</v></c></row>'),
+        }
+        data = bytearray(xlsx_from_parts(parts))
+        # Corrupt only the first local file header name; the central directory keeps the real name.
+        data[data.index(b"xl/workbook.xml")] = ord("X")
+        result, _ = self.invoke("profile", self.write("mismatch.xlsx", bytes(data)), ok=False)
+        self.assertEqual(result["error"]["code"], "invalid_xlsx")
+        self.assertTrue(result["error"]["message"].startswith("Cannot read XLSX workbook:"))
+
+    def test_xlsx_entry_size_limits_are_enforced(self):
+        from lib.common import DataError
+        from lib.source import _XlsxReader, _xlsx_info
+
+        class OversizedInfo:
+            file_size = 64 * 1024 * 1024 + 1
+
+        class Archive:
+            def getinfo(self, name):
+                return OversizedInfo()
+
+        with self.assertRaises(DataError) as error:
+            _xlsx_info(Archive(), "xl/workbook.xml")
+        self.assertEqual(error.exception.code, "resource_limit")
+        self.assertIn("64 MiB", str(error.exception))
+
+        class HugeChunk:
+            def __len__(self):
+                return 64 * 1024 * 1024 + 1
+
+        class HugeStream:
+            def read(self, size=-1):
+                return HugeChunk()
+
+        reader = _XlsxReader(HugeStream(), "xl/worksheets/sheet1.xml")
+        with self.assertRaises(DataError) as error:
+            reader.read(1024 * 1024)
+        self.assertEqual(error.exception.code, "resource_limit")
+        self.assertIn("decompressed", str(error.exception))
+
+        class MemoryErrorStream:
+            def read(self, size=-1):
+                raise MemoryError("out of memory")
+
+        reader = _XlsxReader(MemoryErrorStream(), "xl/worksheets/sheet1.xml")
+        with self.assertRaises(MemoryError):
+            reader.read(1024 * 1024)
+
+    def test_stdin_xlsx_bytes_are_read_from_memory(self):
+        from lib.source import DataSource
+        payload = xlsx_bytes((("Sheet1",
+                               '<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c></row>'
+                               '<row r="2"><c r="A2"><v>1</v></c></row>'),))
+        source = DataSource("-", fmt="xlsx", stdin_bytes=payload)
+        self.assertIsNone(source.encoding)
+        self.assertEqual(list(source.rows()), [{"id": 1}])
+        self.assertEqual(source.sheets, ["Sheet1"])
+
+    def test_csv_column_count_and_name_limits(self):
+        wide = self.write("wide.csv", ",".join("c%d" % index for index in range(257)) + "\n"
+                          + ",".join("1" for _ in range(257)) + "\n")
+        result, _ = self.invoke("profile", wide, ok=False)
+        self.assertEqual(result["error"]["code"], "resource_limit")
+        self.assertIn("256-column", result["error"]["message"])
+        long_name = self.write("long-name.csv", "k" * 1025 + "\n1\n")
+        result, _ = self.invoke("profile", long_name, ok=False)
+        self.assertEqual(result["error"]["code"], "resource_limit")
+        self.assertIn("1024 characters", result["error"]["message"])
+
+    def test_csv_physical_line_over_4_mib_is_resource_limit(self):
+        from lib.common import MAX_RECORD
+        path = self.write("long-line.csv", "a" * (MAX_RECORD + 10) + "\n1\n")
+        result, _ = self.invoke("profile", path, ok=False, timeout=120)
+        self.assertEqual(result["error"]["code"], "resource_limit")
+        self.assertIn("4 MiB", result["error"]["message"])
+        from lib.common import DataError
+        from lib.source import DataSource
+        with self.assertRaises(DataError) as error:
+            DataSource(path).read_csv_headers()
+        self.assertEqual(error.exception.code, "resource_limit")
+        self.assertIn("4 MiB", str(error.exception))
+
+    def test_read_csv_headers_empty_non_csv_and_malformed(self):
+        from lib.common import DataError
+        from lib.source import DataSource
+        self.assertEqual(DataSource(self.write("empty.csv", "")).read_csv_headers(), [])
+        self.assertEqual(DataSource(self.write("ok.csv", "a,a,\n1,2,3\n")).read_csv_headers(),
+                         ["a", "a_2", "column_3"])
+        self.assertIsNone(DataSource(self.write("records.jsonl", '{"a":1}\n')).read_csv_headers())
+        with self.assertRaises(DataError) as error:
+            DataSource(self.write("broken-header.csv", '"unclosed\n')).read_csv_headers()
+        self.assertEqual(error.exception.code, "input_error")
+        self.assertIn("Cannot read CSV header", str(error.exception))
+
+    def test_csv_unterminated_quote_row_is_skipped_as_malformed(self):
+        path = self.write("unterminated.csv", 'a,b\n1,"unterminated\n')
+        result, _ = self.invoke("profile", path, timeout=60)
+        self.assertEqual(result["row_count"], 0)
+        self.assertEqual(result["malformed_rows"], 1)
+        self.assertIn("Malformed CSV records were skipped.", result["warnings"])
+
+    def test_csv_blank_lines_are_skipped(self):
+        path = self.write("blank-lines.csv", "a\n1\n\n2\n")
+        result, _ = self.invoke("profile", path)
+        self.assertEqual(result["row_count"], 2)
+        self.assertEqual(result["malformed_rows"], 0)
+        self.assertEqual(self.invoke("sample", path, "--n", "5")[0]["rows"], [{"a": "1"}, {"a": "2"}])
+
+    def test_jsonl_blank_lines_are_skipped(self):
+        path = self.write("blank-lines.jsonl", '{"a":1}\n\n{"a":2}\n')
+        result, _ = self.invoke("profile", path)
+        self.assertEqual(result["row_count"], 2)
+        self.assertEqual(result["malformed_rows"], 0)
+
+    def test_json_column_name_exceeding_1024_characters_is_resource_limit(self):
+        path = self.write("long-key.jsonl", '{"' + "k" * 1025 + '":1}\n')
+        result, _ = self.invoke("profile", path, ok=False)
+        self.assertEqual(result["error"]["code"], "resource_limit")
+        self.assertIn("1024 characters", result["error"]["message"])
+
+    def test_log_format_rows_are_unsupported(self):
+        path = self.write("app.log", "2026-01-01 INFO ready\n")
+        result, _ = self.invoke("sample", path, "--n", "1", ok=False)
+        self.assertEqual(result["error"]["code"], "unsupported_operation")
+        self.assertIn("profile or logs", result["error"]["message"])
+
+    def test_parquet_column_count_limit(self):
+        from lib.common import DataError
+        from lib.source import DataSource
+        path = self.write("wide.parquet", "fake")
+        description = [("c%d" % index, None) for index in range(257)]
+        with patch("lib.source.importlib.import_module", return_value=FakeDuckDB(description, [])):
+            with self.assertRaises(DataError) as error:
+                list(DataSource(path).rows())
+        self.assertEqual(error.exception.code, "resource_limit")
+        self.assertIn("256-column", str(error.exception))
+
+    def test_sqlite_wide_table_rows_are_rejected(self):
+        from lib.common import DataError
+        from lib.source import DataSource
+        path = self.directory / "wide.db"
+        with closing(sqlite3.connect(path)) as connection, connection:
+            connection.execute("CREATE TABLE wide (%s)" % ",".join("c%d" % index for index in range(257)))
+        with self.assertRaises(DataError) as error:
+            list(DataSource(path, table="wide").rows())
+        self.assertEqual(error.exception.code, "resource_limit")
+        self.assertIn("256-column", str(error.exception))

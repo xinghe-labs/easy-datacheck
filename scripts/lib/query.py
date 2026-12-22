@@ -654,7 +654,7 @@ def _duckdb_execute(connection, sql, parameters, args):
                     break
                 rows.append(preview)
             if timed_out:
-                raise DataError("query_timeout", "DuckDB query exceeded the 5-second limit.")
+                raise DataError("query_timeout", "DuckDB query exceeded the %g-second limit." % DUCKDB_TIMEOUT)
             return {"column_names": names, "rows": rows, "truncated": truncated, "limit": args.limit,
                     "memory_limited": memory_limited, "output_truncated": clipped_cells or memory_limited,
                     "engine_used": "duckdb"}
@@ -665,7 +665,7 @@ def _duckdb_execute(connection, sql, parameters, args):
         raise
     except Exception as exc:
         if timed_out:
-            raise DataError("query_timeout", "DuckDB query exceeded the 5-second limit.") from exc
+            raise DataError("query_timeout", "DuckDB query exceeded the %g-second limit." % DUCKDB_TIMEOUT) from exc
         raise DataError("sql_error", str(exc)) from exc
     finally:
         timer.cancel()

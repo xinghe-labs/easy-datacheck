@@ -1,10 +1,11 @@
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import zipfile
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -822,6 +823,242 @@ class TestCheck(CliCase):
         self.assertFalse(payload["passed"])
         self.assertFalse(payload["coverage_complete"])
         self.assertEqual(payload["coverage_issues"], ["scan_truncated"])
+
+
+    def test_shorthand_rule_structure_errors(self):
+        from lib.check import _parse_rule_spec
+        from lib.common import DataError
+
+        cases = {
+            ":id": "Rule spec is missing a check name.",
+            " :id": "Rule spec is missing a check name.",
+            "min_rows": "min_rows needs a numeric value.",
+            "max_rows:  ": "max_rows needs a numeric value.",
+            "not_null": "not_null needs a column name.",
+            "unique:": "unique needs a column name.",
+            "min:id": "min needs a value, e.g. min:column:value",
+            "max_null_rate:id": "max_null_rate needs a value, e.g. max_null_rate:column:value",
+            "": "Each --rule must be a non-empty JSON object or shorthand.",
+            "   ": "Each --rule must be a non-empty JSON object or shorthand.",
+        }
+        for spec, fragment in cases.items():
+            with self.subTest(spec=spec):
+                with self.assertRaises(DataError) as error:
+                    _parse_rule_spec(spec)
+                self.assertEqual(error.exception.code, "invalid_rule")
+                self.assertIn(fragment, error.exception.args[0])
+        # The CLI reports the same message with exit code 2.
+        path = self.write("data.csv", "id\n1\n")
+        payload, run = self.run_check(path, "--rule", "min:id", expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        self.assertIn("min needs a value, e.g. min:column:value", payload["error"]["message"])
+        self.assertIn("invalid_rule", run.stderr)
+
+    def test_numeric_rule_values_must_be_finite_and_integral(self):
+        from lib.check import _normalize_rule, _parse_rule_spec
+        from lib.common import DataError
+
+        cases = {
+            "min:amount:inf": "min bound must be a finite number.",
+            "max:amount:nan": "max bound must be a finite number.",
+            '{"check":"max_null_rate","column":"amount","value":true}':
+                "max_null_rate must be a finite number.",
+            '{"check":"min","column":"amount","value":[]}': "min bound must be a finite number.",
+            "min_rows:1.5": "min_rows value must be an integer.",
+            "max_rows:0.5": "max_rows value must be an integer.",
+            "min_rows:-1": "min_rows value must be >= 0.",
+            '{"check":"max_rows","value":-2}': "max_rows value must be >= 0.",
+        }
+        for spec, fragment in cases.items():
+            with self.subTest(spec=spec):
+                with self.assertRaises(DataError) as error:
+                    _normalize_rule(_parse_rule_spec(spec), 1)
+                self.assertEqual(error.exception.code, "invalid_rule")
+                self.assertIn("Rule 1: ", error.exception.args[0])
+                self.assertIn(fragment, error.exception.args[0])
+        path = self.write("amounts.csv", "amount\n1\n2\n")
+        payload, _ = self.run_check(path, "--rule", "min:amount:inf", expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        self.assertIn("min bound must be a finite number.", payload["error"]["message"])
+        # Integral floats are accepted and normalized to ints.
+        payload, _ = self.run_check(path, "--rule", "min_rows:2.0", "--rule", "max_rows:2.0")
+        self.assertTrue(payload["passed"])
+        self.assertEqual([item["parameters"] for item in payload["results"]],
+                         [{"min_rows": 2}, {"max_rows": 2}])
+
+    def test_rules_file_invalid_utf8_scalar_and_entry_errors(self):
+        path = self.write("data.csv", "id\n1\n")
+        binary = self.write("binary-rules.json", b"\xff\xfe\x00[")
+        payload, _ = self.run_check(path, "--rules", binary, expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        self.assertIn("not valid UTF-8 JSON", payload["error"]["message"])
+        scalar = self.write("scalar-rules.json", "42")
+        payload, _ = self.run_check(path, "--rules", scalar, expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        self.assertIn("must contain a list of rules or a rules object", payload["error"]["message"])
+        text = self.write("text-rules.json", '"not_null:id"')
+        payload, _ = self.run_check(path, "--rules", text, expected=2)
+        self.assertIn("must contain a list of rules", payload["error"]["message"])
+        entries = self.write("entry-rules.json", '["not_null:id", 7]')
+        payload, run = self.run_check(path, "--rules", entries, expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        self.assertIn("Rule 1: A rule must be a JSON object.", payload["error"]["message"])
+        self.assertIn("invalid_rule", run.stderr)
+
+    def test_rules_file_read_error_is_reported(self):
+        path = self.write("data.csv", "id\n1\n")
+        rules = self.write("rules.json", '[{"check":"not_null","column":"id"}]')
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch("lib.check.Path.read_bytes", side_effect=OSError("access denied")), \
+                redirect_stdout(stdout), redirect_stderr(stderr):
+            code = main(["check", str(path), "--rules", str(rules), "--json"])
+        self.assertEqual(code, 2)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["error"]["code"], "file_not_found")
+        self.assertIn("Cannot read rules file: access denied", payload["error"]["message"])
+
+    def test_rules_file_growth_between_stat_and_read_is_rejected(self):
+        path = self.write("data.csv", "id\n1\n")
+        rules = self.write("rules.json", '[{"check":"not_null","column":"id"}]')
+        oversized = b"[" + b" " * (1024 * 1024) + b"]"
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch("lib.check.Path.read_bytes", return_value=oversized), \
+                redirect_stdout(stdout), redirect_stderr(stderr):
+            code = main(["check", str(path), "--rules", str(rules), "--json"])
+        self.assertEqual(code, 2)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["error"]["code"], "resource_limit")
+        self.assertIn("exceeds the 1 MiB limit", payload["error"]["message"])
+
+    def test_json_rule_object_validation_errors(self):
+        from lib.check import _normalize_rule, _parse_rule_spec
+        from lib.common import DataError
+
+        cases = {
+            "{}": "Rule is missing a check name.",
+            '{"check":"   "}': "Rule is missing a check name.",
+            '{"name":3}': "Rule is missing a check name.",
+            '{"check":"bogus","column":"id"}': "Unknown check: bogus",
+            '{"check":"required_columns"}': "required_columns needs a non-empty columns list.",
+            '{"check":"required_columns","columns":[]}': "required_columns needs a non-empty columns list.",
+            '{"check":"required_columns","columns":["id",""]}':
+                "required_columns entries must be non-empty strings.",
+            '{"check":"required_columns","columns":["id",5]}':
+                "required_columns entries must be non-empty strings.",
+            '{"check":"min_rows"}': "min_rows needs a value.",
+            '{"check":"max_rows"}': "max_rows needs a value.",
+            '{"check":"min_rows","value":-1}': "min_rows value must be >= 0.",
+            '{"check":"max_null_rate","column":"id"}': "max_null_rate needs a threshold.",
+            '{"check":"min","column":"amount"}': "min needs a numeric bound.",
+            '{"check":"max","column":"amount"}': "max needs a numeric bound.",
+            '{"check":"regex","column":"id"}': "regex needs a non-empty pattern.",
+            '{"check":"regex","column":"id","pattern":""}': "regex needs a non-empty pattern.",
+            '{"check":"allowed","column":"id"}': "allowed needs a non-empty values list.",
+            '{"check":"allowed","column":"id","values":[]}': "allowed needs a non-empty values list.",
+            '{"check":"allowed","column":"id","values":["a",["b"]]}': "allowed values must be scalars.",
+            '{"check":"allowed","column":"id","values":[null]}': "allowed values must be scalars.",
+        }
+        for spec, fragment in cases.items():
+            with self.subTest(spec=spec):
+                with self.assertRaises(DataError) as error:
+                    _normalize_rule(_parse_rule_spec(spec), 1)
+                self.assertEqual(error.exception.code, "invalid_rule")
+                self.assertIn("Rule 1: ", error.exception.args[0])
+                self.assertIn(fragment, error.exception.args[0])
+        path = self.write("data.csv", "id,amount\n1,5\n")
+        for spec, fragment in (('{"check":"bogus","column":"id"}', "Rule 1: Unknown check: bogus"),
+                               ("[1]", "A JSON --rule must be an object.")):
+            with self.subTest(spec=spec):
+                payload, run = self.run_check(path, "--rule", spec, expected=2)
+                self.assertEqual(payload["error"]["code"], "invalid_rule")
+                self.assertIn(fragment, payload["error"]["message"])
+                self.assertIn("invalid_rule", run.stderr)
+
+    def test_json_required_columns_accepts_comma_separated_string(self):
+        path = self.write("data.csv", "id,name\n1,alice\n")
+        payload, _ = self.run_check(path, "--rule", '{"check":"required_columns","columns":"id, name"}')
+        self.assertTrue(payload["passed"])
+        self.assertEqual(payload["results"][0]["parameters"], {"columns": ["id", "name"]})
+        payload, _ = self.run_check(path, "--rule", '{"check":"required_columns","value":"id"}')
+        self.assertTrue(payload["passed"])
+        self.assertEqual(payload["results"][0]["parameters"], {"columns": ["id"]})
+
+    def test_unknown_column_preview_handles_all_names_over_budget(self):
+        first = "a" * 300
+        second = "b" * 300
+        path = self.write("long-names.csv", first + "," + second + "\n1,2\n")
+        payload, _ = self.run_check(path, "--rule", "not_null:nope", expected=2)
+        self.assertEqual(payload["error"]["code"], "invalid_rule")
+        message = payload["error"]["message"]
+        self.assertIn("(2 columns, names too long to list)", message)
+        self.assertNotIn(first, message)
+        self.assertNotIn(second, message)
+        self.assertLessEqual(len(message), 200)
+
+    def test_allowed_json_numeric_values_match_numeric_cells(self):
+        path = self.write("numeric-allowed.csv", "amount\n1\n2.5\n3\n")
+        rule = json.dumps({"check": "allowed", "column": "amount", "values": [1.0, 2.5]})
+        payload, _ = self.run_check(path, "--rule", rule, expected=1)
+        item = payload["results"][0]
+        self.assertFalse(item["passed"])
+        self.assertEqual(item["failed_rows"], 1)
+        self.assertEqual(item["examples"], [{"row": 3, "value": "3"}])
+
+    def test_allowed_matches_hex_encoded_blob_values(self):
+        database = self.directory / "blobs.db"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("CREATE TABLE blobs(id INTEGER PRIMARY KEY, payload BLOB)")
+            connection.executemany("INSERT INTO blobs(id, payload) VALUES (?, ?)",
+                                   [(1, b"\x01\x02"), (2, b"\x03")])
+        payload, _ = self.run_check(
+            database, "--table", "blobs", "--rule", "allowed:payload:0102", expected=1)
+        item = payload["results"][0]
+        self.assertFalse(item["passed"])
+        self.assertEqual(item["failed_rows"], 1)
+        self.assertEqual(item["examples"], [{"row": 2, "value": "03"}])
+
+    def test_type_min_max_and_regex_failures_are_recorded(self):
+        path = self.write("violations.csv", "code,amount\nabc,not-a-number\n")
+        payload, _ = self.run_check(
+            path,
+            "--rule", "type:code:int",
+            "--rule", "min:amount:0",
+            "--rule", "max:amount:0",
+            "--rule", "regex:code:^[0-9]+$",
+            "--rule", "type:code:bool",
+            expected=1,
+        )
+        self.assertEqual(payload["failed_rules"], 5)
+        for item in payload["results"]:
+            with self.subTest(check=item["check"]):
+                self.assertFalse(item["passed"])
+                self.assertEqual(item["failed_rows"], 1)
+                self.assertEqual(len(item["examples"]), 1)
+                self.assertEqual(item["examples"][0]["row"], 1)
+
+    def test_propose_warns_when_frequent_values_exceed_proposal_limit(self):
+        value = "x" * 1030
+        rows = "".join("%d,%s\n" % (index, value) for index in range(1, 6))
+        path = self.write("propose-long-values.csv", "id,label\n" + rows)
+        payload, _ = self.run_check(path, "--propose")
+        rules = payload["rules"]
+        self.assertNotIn("allowed", [rule["check"] for rule in rules])
+        warnings = [text for text in payload["warnings"]
+                    if "frequent values exceed the 1 KiB proposal limit" in text]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("allowed was not proposed for label", warnings[0])
+        self.assertEqual(payload["rule_count"], len(rules))
+
+    def test_load_rules_requires_a_rule_source(self):
+        from lib.check import load_rules
+        from lib.common import DataError
+
+        for arguments in (SimpleNamespace(rules=None, rule=None), SimpleNamespace(rules=None, rule=[])):
+            with self.subTest(arguments=arguments):
+                with self.assertRaises(DataError) as error:
+                    load_rules(arguments)
+                self.assertEqual(error.exception.code, "invalid_arguments")
+                self.assertIn("Specify --rules or at least one --rule.", str(error.exception))
 
 
 if __name__ == "__main__":

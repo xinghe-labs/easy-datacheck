@@ -180,6 +180,18 @@ class TestLogs(CliCase):
         signatures = sorted(group["signature"] for group in result["groups"])
         self.assertEqual(signatures, ["RuntimeError: worse", "ValueError: bad"])
 
+    def test_long_headerless_traceback_keys_on_the_exception_in_its_tail(self):
+        text = ('Traceback (most recent call last):\n'
+                '  File "a.py", line 1, in one\n'
+                '  File "b.py", line 2, in two\n'
+                '  File "c.py", line 3, in three\n'
+                '  File "d.py", line 4, in four\n'
+                '  File "e.py", line 5, in five\n'
+                'KeyError: missing\n')
+        result, _ = self.invoke("logs", self.write("long-stack.log", text), "--cell-chars", "4096")
+        self.assertEqual(result["event_count"], 1)
+        self.assertEqual(result["groups"][0]["signature"], "KeyError: missing")
+
     def test_secret_redaction_default_explicit_and_opt_out(self):
         secrets = ("super-secret", "raw-token", "my-api-key", "url-password", "querysecret", "jsonsecret")
         text = ('2026-01-01T00:00:00Z ERROR auth Bearer raw-token password=super-secret api_key=my-api-key '
@@ -438,3 +450,207 @@ class TestLogs(CliCase):
         from lib.common import timestamp
         self.assertEqual(timestamp("2026-01-01T00:00:00.1Z"), "2026-01-01T00:00:00.100000Z")
         self.assertEqual(timestamp("2026-01-01T00:00:00.1234567Z"), "2026-01-01T00:00:00.123456Z")
+
+    def test_json_log_field_normalization_and_time_fallbacks(self):
+        records = [
+            {"level": "error", "msg": {"detail": "boom"}, "error": 7},
+            {"level": "info", "message": ["step", 1]},
+        ]
+        path = self.write("json-fields.log", "".join(json.dumps(record) + "\n" for record in records))
+        result, _ = self.invoke("logs", path, "--level", "INFO,ERROR")
+        self.assertEqual(result["event_count"], 2)
+        samples = {group["signature"]: group["sample"] for group in result["groups"]}
+        self.assertEqual(samples['{"detail": "boom"}'], '{"detail": "boom"}\n7')
+        self.assertEqual(samples['["step", <n>]'], '["step", 1]')
+        self.assertEqual(result["time_range"], {"first": None, "last": None})
+
+        times = [
+            {"level": "error", "ts": True, "msg": "bool time"},
+            {"level": "error", "ts": 12345, "msg": "small epoch"},
+            {"level": "error", "ts": {"seconds": 1}, "msg": "object time"},
+        ]
+        path = self.write("json-times.log", "".join(json.dumps(record) + "\n" for record in times))
+        result, _ = self.invoke("logs", path, "--level", "ERROR")
+        self.assertEqual(result["event_count"], 3)
+        self.assertEqual(result["time_range"], {"first": None, "last": None})
+        self.assertEqual(result["first_error"]["signature"], "bool time")
+        self.assertIsNone(result["first_error"]["time"])
+        self.assertTrue(all(group["first_seen"] is None for group in result["groups"]))
+
+    def test_json_event_keeps_lines_past_the_first_four_in_its_tail(self):
+        record = {"level": "error", "msg": "m1", "message": "m2", "error": "e3", "err": "e4",
+                  "exception": "e5", "stack": "s6", "traceback": "t7"}
+        path = self.write("json-many.log", json.dumps(record) + "\n")
+        result, _ = self.invoke("logs", path, "--level", "ERROR", "--cell-chars", "4096")
+        group = result["groups"][0]
+        self.assertEqual(group["signature"], "m1")
+        self.assertEqual(group["sample"], "m1\nm2\ne3\ne4\ne5\ns6\nt7")
+
+    def test_json_traceback_signature_uses_the_exception_past_the_first_four(self):
+        record = {"level": "error", "msg": "Traceback (most recent call last):",
+                  "message": '  File "a.py", line 1, in one',
+                  "error": '  File "b.py", line 2, in two',
+                  "err": '  File "c.py", line 3, in three',
+                  "exception": '  File "d.py", line 4, in four',
+                  "stack": "KeyError: missing"}
+        path = self.write("json-stack.log", json.dumps(record) + "\n")
+        result, _ = self.invoke("logs", path, "--cell-chars", "4096")
+        self.assertEqual(result["event_count"], 1)
+        self.assertEqual(result["groups"][0]["signature"], "KeyError: missing")
+
+    def test_canonical_keeps_tokens_that_only_look_like_ipv6(self):
+        self.assertEqual(canonical("host a:b:c up"), "host a:b:c up")
+        self.assertEqual(canonical("peer ::1"), "peer <ip>")
+
+    def test_exception_line_promotes_an_unknown_event_to_error(self):
+        text = "service noise\n    detail line\njava.lang.RuntimeException: boom\n"
+        result, _ = self.invoke("logs", self.write("unknown-stack.log", text), "--cell-chars", "4096")
+        self.assertEqual(result["event_count"], 1)
+        self.assertEqual(result["severity_counts"], {"ERROR": 1})
+        self.assertEqual(result["matched_events"], 1)
+        group = result["groups"][0]
+        self.assertEqual(group["signature"], "service noise")
+        self.assertIn("java.lang.RuntimeException: boom", group["sample"])
+
+    def test_unclassified_lines_and_out_of_range_access_status_are_unknown(self):
+        text = ('127.0.0.1 - - [09/Dec/2026:12:00:00 +0800] "GET /a HTTP/1.1" 999 0\n'
+                "plain unstructured line\n")
+        result, _ = self.invoke("logs", self.write("unknown.log", text), "--level", "UNKNOWN")
+        self.assertEqual(result["severity_counts"], {"UNKNOWN": 2})
+        self.assertEqual(result["event_count"], 2)
+        self.assertEqual(result["matched_events"], 2)
+
+    def test_leading_blank_lines_are_skipped(self):
+        path = self.write("leading-blank.log", "\n   \nERROR first failure\n")
+        result, _ = self.invoke("logs", path)
+        self.assertEqual(result["scanned_lines"], 3)
+        self.assertEqual(result["event_count"], 1)
+        self.assertEqual(result["severity_counts"], {"ERROR": 1})
+        self.assertEqual(result["groups"][0]["signature"], "ERROR first failure")
+
+    def test_broken_or_keyless_json_lines_are_parsed_as_plain_text(self):
+        text = '{"level":"error","msg":"structured"}\n{broken}\n{"foo":1}\n'
+        result, _ = self.invoke("logs", self.write("broken-json.log", text), "--level", "UNKNOWN")
+        self.assertEqual(result["event_count"], 3)
+        self.assertEqual(result["severity_counts"], {"ERROR": 1, "UNKNOWN": 2})
+        self.assertEqual(result["matched_events"], 2)
+        self.assertEqual(sorted(group["signature"] for group in result["groups"]),
+                         ['{"foo":<n>}', "{broken}"])
+
+    def test_truncated_headerless_traceback_keys_on_its_header(self):
+        text = 'Traceback (most recent call last):\n  File "a.py", line 1, in main\n'
+        result, _ = self.invoke("logs", self.write("truncated-stack.log", text), "--cell-chars", "4096")
+        self.assertEqual(result["event_count"], 1)
+        self.assertEqual(result["severity_counts"], {"ERROR": 1})
+        self.assertEqual(result["groups"][0]["signature"], "Traceback (most recent call last):")
+
+    def test_scan_cap_stops_before_opening_following_shards(self):
+        import io
+        from contextlib import nullcontext
+        from lib.logs import LogReader
+
+        class Source:
+            def __init__(self, text=None):
+                self.text = text
+
+            def open_text(self):
+                if self.text is None:
+                    raise AssertionError("a shard after truncation must never be opened")
+                return nullcontext(io.StringIO(self.text))
+
+        reader = LogReader([Source("ERROR one\nERROR two\nERROR three\n"), Source()], 2)
+        events = list(reader.events())
+        self.assertTrue(reader.truncated)
+        self.assertEqual(reader.lines, 2)
+        self.assertEqual(len(events), 2)
+
+    def test_scan_cap_stops_before_reading_following_shards(self):
+        first = self.write("cap-first.log",
+                           "2026-01-01T00:00:01Z ERROR first\n"
+                           "2026-01-01T00:00:02Z ERROR second\n"
+                           "2026-01-01T00:00:03Z ERROR third\n")
+        second = self.write("cap-second.log", "2026-01-01T00:00:04Z ERROR from second shard\n")
+        result, _ = self.invoke("logs", first, "--also", second, "--max-scan-rows", "2")
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["scanned_lines"], 2)
+        self.assertEqual(result["event_count"], 2)
+        self.assertEqual(result["matched_events"], 2)
+        self.assertEqual(result["extra_paths"], [str(second.resolve())])
+        self.assertFalse(any("second shard" in group["signature"] for group in result["groups"]))
+
+    def test_grep_filters_out_non_matching_events(self):
+        path = self.write("grep-filter.log", "ERROR alpha failed\nERROR beta failed\n")
+        result, _ = self.invoke("logs", path, "--grep", "alpha")
+        self.assertEqual(result["event_count"], 2)
+        self.assertEqual(result["matched_events"], 1)
+        self.assertEqual(result["groups"][0]["signature"], "ERROR alpha failed")
+
+    def test_more_than_1024_signatures_evicts_the_least_frequent_group(self):
+        def code(index):
+            letters = []
+            for _ in range(3):
+                index, remainder = divmod(index, 26)
+                letters.append(chr(97 + remainder))
+            return "".join(reversed(letters))
+
+        # 1023 signatures with two events each, plus one unique signature in the middle
+        # of the insertion order. The 1025th distinct signature must evict the count-1
+        # group (least frequent), not the first, last or most frequent one.
+        lines = []
+        for index in list(range(512)) + [None] + list(range(512, 1023)):
+            if index is None:
+                lines.append("ERROR unique zzz")
+                continue
+            signature = "ERROR repeated " + code(index)
+            lines.extend([signature, signature])
+        lines.append("ERROR aaa new")
+        path = self.write("many-groups.log", "\n".join(lines) + "\n")
+        result, _ = self.invoke("logs", path, "--top", "1000", "--limit", "1000", "--max-chars", "1000000")
+        self.assertEqual(result["event_count"], 2048)
+        self.assertEqual(result["matched_events"], 2048)
+        self.assertTrue(result["groups_approximate"])
+        self.assertTrue(result["groups_truncated"])
+        self.assertEqual(len(result["groups"]), 1000)
+        self.assertNotIn("ERROR unique zzz", [group["signature"] for group in result["groups"]])
+        top = result["groups"][0]
+        self.assertEqual(top["signature"], "ERROR aaa new")
+        self.assertEqual(top["count"], 2)
+        self.assertEqual(top["max_count_error"], 1)
+
+    def test_logs_rejects_tabular_input(self):
+        result, _ = self.invoke("logs", self.write("data.csv", "id\n1\n"), ok=False)
+        self.assertEqual(result["error"]["code"], "unsupported_operation")
+        self.assertIn("logs expects .log/.txt", result["error"]["message"])
+
+    def test_extra_shard_warnings_are_merged_with_dedup_and_cap(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from lib.logs import analyze_logs
+        from lib.source import DataSource
+
+        # Log shards do not currently emit warnings of their own, so exercise the
+        # shard-warning merge with warned DataSource instances.
+        primary = self.write("primary.log", "ERROR primary failure\n")
+        first_extra = self.write("first-extra.log", "ERROR first extra\n")
+        second_extra = self.write("second-extra.log", "ERROR second extra\n")
+        shard_warnings = {
+            first_extra.name: ["w%d" % index for index in range(9)],
+            second_extra.name: ["w0", "w9", "w10"],
+        }
+        original_init = DataSource.__init__
+
+        def warned_init(source, path, *args, **kwargs):
+            original_init(source, path, *args, **kwargs)
+            source.warnings = list(shard_warnings.get(Path(path).name, ()))
+
+        source = DataSource(primary)
+        args = SimpleNamespace(max_scan_rows=100, top=10, limit=10,
+                               also=[str(first_extra), str(second_extra)])
+        with patch.object(DataSource, "__init__", warned_init):
+            result = analyze_logs(source, args)
+        self.assertEqual(result["extra_paths"],
+                         [str(first_extra.resolve()), str(second_extra.resolve())])
+        self.assertEqual(result["warnings"], ["w%d" % index for index in range(10)])
+        self.assertEqual(result["event_count"], 3)

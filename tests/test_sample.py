@@ -2,6 +2,7 @@ from collections import Counter
 from types import SimpleNamespace
 
 from support import CliCase
+from lib.common import DataError
 from lib.sample import sample
 
 
@@ -64,3 +65,39 @@ class TestSample(CliCase):
             self.assertEqual(result["rows"], [])
         result, _ = self.invoke("sample", self.database(), "--table", "users", "--mode", "tail", "--n", "1")
         self.assertEqual(result["rows"][0]["id"], 3)
+
+    def test_retained_row_budget_is_enforced(self):
+        class BigSource:
+            columns = ["big"]
+
+            def rows(self):
+                payload = b"\x00" * (1024 * 1024)
+                for _ in range(20):
+                    yield {"big": payload}
+
+            def metadata(self):
+                return {}
+
+        arguments = SimpleNamespace(mode="head", n=20, seed=42, col=None, cell_chars=2_000_000)
+        with self.assertRaises(DataError) as error:
+            sample(BigSource(), arguments)
+        self.assertEqual(error.exception.code, "resource_limit")
+        self.assertIn("16 MiB", str(error.exception))
+
+    def test_stratified_stratum_value_length_limit(self):
+        path = self.write("long-stratum.csv", "id,team\n1," + "x" * 4097 + "\n")
+        result, _ = self.invoke("sample", path, "--mode", "stratified", "--col", "team", ok=False)
+        self.assertEqual(result["error"]["code"], "resource_limit")
+        self.assertIn("4096 characters", result["error"]["message"])
+
+    def test_stratified_strata_count_limit(self):
+        rows = "".join("%d,t%d\n" % (index, index) for index in range(256))
+        at_limit, _ = self.invoke("sample", self.write("strata-ok.csv", "id,team\n" + rows),
+                                  "--mode", "stratified", "--col", "team", "--n", "3")
+        self.assertEqual(at_limit["strata_count"], 256)
+        self.assertEqual(len(at_limit["rows"]), 3)
+        rows += "256,t256\n"
+        over, _ = self.invoke("sample", self.write("strata-over.csv", "id,team\n" + rows),
+                              "--mode", "stratified", "--col", "team", ok=False)
+        self.assertEqual(over["error"]["code"], "resource_limit")
+        self.assertIn("256 strata", over["error"]["message"])

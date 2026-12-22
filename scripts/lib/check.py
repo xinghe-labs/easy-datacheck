@@ -103,7 +103,7 @@ def _parse_rule_spec(spec):
     if not isinstance(spec, str) or not spec.strip():
         raise DataError("invalid_rule", "Each --rule must be a non-empty JSON object or shorthand.")
     text = spec.strip()
-    if text.startswith("{"):
+    if text.startswith(("{", "[")):
         try:
             value = json.loads(text)
         except ValueError as exc:
@@ -256,7 +256,6 @@ def _normalize_rule(raw, index):
         rule["values"] = cleaned
         _prepare_allowed(rule)
         return rule
-    raise _invalid(index, "Unsupported check: " + name)
 
 
 def load_rules(args):
@@ -347,14 +346,9 @@ def _allowed_match(raw, rule):
     text = str(raw).strip()
     if text in rule["allowed_text"] or text.lower() in rule["allowed_lower"]:
         return True
-    if kind == "bool" and str(value).lower() in rule["allowed_lower"]:
+    # typed() only reports int/float for values that convert to a finite float.
+    if kind in ("int", "float") and float(value) in rule["allowed_numbers"]:
         return True
-    if kind in ("int", "float"):
-        try:
-            if float(value) in rule["allowed_numbers"]:
-                return True
-        except (OverflowError, ValueError):
-            pass
     if isinstance(value, str):
         candidate = value.strip()
         if candidate in rule["allowed_text"] or candidate.lower() in rule["allowed_lower"]:
@@ -563,11 +557,9 @@ def propose_rules(source, args):
         if (not truncated and column["type"] in ("int", "float") and numeric is not None
                 and not numeric.get("redacted") and not numeric.get("strict_privacy")):
             hint = hints.get(name, {})
-            minimum, maximum = hint.get("min"), hint.get("max")
-            if minimum is None or maximum is None:
-                minimum, maximum = numeric["min"], numeric["max"]
-            rules.append({"column": name, "check": "min", "value": minimum})
-            rules.append({"column": name, "check": "max", "value": maximum})
+            if hint.get("min") is not None and hint.get("max") is not None:
+                rules.append({"column": name, "check": "min", "value": hint["min"]})
+                rules.append({"column": name, "check": "max", "value": hint["max"]})
         if (not truncated
                 and column.get("suggested_role") == "dimension"
                 and not column["top_values_approximate"]

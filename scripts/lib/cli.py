@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import argparse
 import csv
+import errno
 import importlib.util
 import json
 import math
+import os
 import platform
 import sqlite3
 import sys
@@ -20,7 +22,7 @@ from .query import query
 from .sample import sample
 from .source import DataSource
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 
 class Parser(argparse.ArgumentParser):
@@ -372,6 +374,26 @@ def main(argv=None):
         sys.stderr.write("output_error: " + detail + "\n")
     try:
         sys.stdout.write(encoded)
-    except BrokenPipeError:
+        sys.stdout.flush()
+    except (BrokenPipeError, OSError) as exc:
+        if not isinstance(exc, BrokenPipeError) and getattr(exc, "errno", None) not in (errno.EPIPE, errno.EINVAL):
+            raise
+        _silence_broken_pipe()
         return 0
     return code
+
+
+def _silence_broken_pipe():
+    """Point stdout at the null device so the interpreter's final flush succeeds."""
+    try:
+        fileno = sys.stdout.fileno()
+    except (AttributeError, OSError, ValueError):
+        return
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, fileno)
+        finally:
+            os.close(devnull)
+    except OSError:
+        pass

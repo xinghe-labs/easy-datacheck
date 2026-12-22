@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.2.3 (2026-12-22)
+
+### Added
+
+- Regression tests for previously untested branches: rule-spec validation and propose warnings, SQL tokenizer and convenience-query limits, input-reader and XLSX error paths, log normalization and clustering edges, PII masking fallbacks, drift numeric parsing, and CLI argument and broken-pipe handling.
+
+### Fixed
+
+- Output written to a closed pipe (`easy-datacheck doctor --json | head -c 0`) now exits 0 quietly instead of raising `OSError` (`EINVAL` on Windows) or printing an interpreter-shutdown "Exception ignored" message; unrelated write errors such as a full disk still propagate.
+- `check --rule` specs starting with `[` are parsed as JSON and rejected with "A JSON --rule must be an object." instead of being misread as a shorthand check name.
+
+### Changed
+
+- `tests/conftest.py` lets pytest collect and run the unittest suite alongside `python -B -m unittest discover -s tests`; a version test keeps `pyproject.toml`, `scripts/lib/cli.py` and the top `CHANGELOG.md` heading in sync.
+- The CI `optional-duckdb` job now runs on macOS as well as Ubuntu and Windows.
+
 ## v0.2.2 (2026-12-22)
 
 ### Fixed

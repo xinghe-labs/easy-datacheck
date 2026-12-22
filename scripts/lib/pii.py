@@ -138,10 +138,8 @@ def _iban_valid(token):
     for char in token[4:] + token[:4]:
         if "0" <= char <= "9":
             remainder = (remainder * 10 + (ord(char) - 48)) % 97
-        elif "A" <= char <= "Z":
-            remainder = (remainder * 100 + (ord(char) - 55)) % 97
         else:
-            return False
+            remainder = (remainder * 100 + (ord(char) - 55)) % 97
     return remainder == 1
 
 

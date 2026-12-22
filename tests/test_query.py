@@ -1,5 +1,6 @@
 import datetime
 import decimal
+import json
 import re
 import sqlite3
 import time
@@ -12,6 +13,20 @@ from support import CliCase
 from lib.common import DataError, quote_identifier
 from lib.query import execute_readonly, query as run_query
 from lib.source import DataSource, readonly_database
+
+
+class ImmediateTimer:
+    """threading.Timer stand-in that fires the timeout callback inside start()."""
+
+    def __init__(self, interval, function):
+        self.interval, self.function = interval, function
+        self.daemon = False
+
+    def start(self):
+        self.function()
+
+    def cancel(self):
+        pass
 
 
 class TestQuery(CliCase):
@@ -953,3 +968,570 @@ class TestQuery(CliCase):
             with self.assertRaises(DataError) as ctx:
                 execute_readonly(WarningConnection(), 'SELECT 1; SELECT 2', [], 10)
             self.assertEqual(ctx.exception.code, 'sql_error')
+
+    def test_select_with_agg_requires_group_by(self):
+        result, _ = self.invoke("query", self.csv, "--select", "team", "--agg", "count", ok=False)
+        self.assertEqual(result["error"]["code"], "invalid_query")
+        self.assertIn("--group-by", result["error"]["message"])
+        result, _ = self.invoke("query", self.csv, "--select", "team", "--group-by", "team", "--agg", "count",
+                                "--order-by", "team:asc")
+        self.assertEqual(result["rows"], [{"team": "A", "count": 2}, {"team": "B", "count": 2}])
+
+    def test_load_memory_budget_includes_per_row_overhead(self):
+        from lib.query import load_memory
+        path = self.write("tiny.csv", "a\n1\n")
+        # One integer cell costs 1 + 16 + 64 = 81 bytes; the 128-byte row overhead
+        # pushes the total past a 100-byte budget only after the cells fit.
+        with patch("lib.query.LOAD_BYTES", 100):
+            with self.assertRaises(DataError) as error:
+                load_memory(DataSource(path), 100)
+        self.assertEqual(error.exception.code, "resource_limit")
+        self.assertIn("64 MiB", error.exception.args[0])
+        with patch("lib.query.LOAD_BYTES", 209):
+            connection, schema, count = load_memory(DataSource(path), 100)
+            connection.close()
+        self.assertEqual(count, 1)
+        self.assertEqual(schema["a"], "INTEGER")
+
+    def test_load_memory_closes_connection_when_insert_fails(self):
+        from lib.query import load_memory
+        source = DataSource(self.csv)
+
+        class FailingConnection:
+            def __init__(self):
+                self.closed = False
+                self.statements = []
+
+            def execute(self, sql, params=None):
+                self.statements.append(sql)
+                return SimpleNamespace()
+
+            def executemany(self, sql, rows):
+                raise sqlite3.OperationalError("disk I/O error")
+
+            def commit(self):
+                raise AssertionError("commit must not run after a failed insert")
+
+            def close(self):
+                self.closed = True
+
+        connection = FailingConnection()
+        with patch("lib.query.sqlite3.connect", return_value=connection):
+            with self.assertRaises(sqlite3.OperationalError) as error:
+                load_memory(source, 100)
+        self.assertTrue(connection.closed)
+        self.assertIn("disk I/O error", str(error.exception))
+        self.assertTrue(any(sql.startswith("CREATE TABLE data") for sql in connection.statements))
+
+    def test_numeric_text_filter_with_non_numeric_value(self):
+        path = self.write("huge.csv", "id,v\n1,99999999999999999999\n2,7.5\n3,100.50\n")
+        result, _ = self.invoke("query", path, "--where", "v=abc", "--select", "id")
+        self.assertEqual(result["rows"], [])
+        result, _ = self.invoke("query", path, "--where", "v!=abc", "--select", "id", "--order-by", "id:asc")
+        self.assertEqual(result["rows"], [{"id": 1}, {"id": 2}, {"id": 3}])
+        # Lexicographic TEXT order would keep ids 1 and 2; numeric order keeps 1 and 3.
+        result, _ = self.invoke("query", path, "--where", "v>=25", "--select", "id", "--order-by", "id:asc")
+        self.assertEqual(result["rows"], [{"id": 1}, {"id": 3}])
+
+    def test_execute_readonly_rejects_oversized_sql_text(self):
+        with closing(sqlite3.connect(":memory:")) as connection:
+            with self.assertRaises(DataError) as error:
+                execute_readonly(connection, "SELECT 1 -- " + "x" * 70000, [], 10)
+        self.assertEqual(error.exception.code, "resource_limit")
+        self.assertIn("65536", error.exception.args[0])
+
+    def test_execute_readonly_memory_limit_truncates_output(self):
+        with closing(sqlite3.connect(":memory:")) as connection:
+            sql = ("WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 400) "
+                   "SELECT n, zeroblob(50000) AS pad FROM c")
+            result = execute_readonly(connection, sql, [], 1000, cell_chars=200000)
+        self.assertTrue(result["memory_limited"])
+        self.assertTrue(result["truncated"])
+        self.assertTrue(result["output_truncated"])
+        self.assertLess(len(result["rows"]), 400)
+        self.assertGreater(len(result["rows"]), 0)
+        self.assertEqual(len(result["rows"][0]["pad"]), 100000)
+
+    def test_duckdb_tokenizer_handles_escapes_comments_and_quoted_identifiers(self):
+        from lib.query import _sql_tokens, _validate_duckdb_sql
+
+        def shape(sql):
+            return [(token.kind, token.text) for token in _sql_tokens(sql)]
+
+        self.assertEqual(shape("SELECT E'it\\'s' AS x"),
+                         [("word", "SELECT"), ("string", ""), ("word", "AS"), ("word", "x")])
+        self.assertEqual(shape("SELECT X'4142', B'1010', R'a''b' FROM data"),
+                         [("word", "SELECT"), ("string", ""), ("punct", ","), ("string", ""),
+                          ("punct", ","), ("string", ""), ("word", "FROM"), ("word", "data")])
+        self.assertEqual(shape("SELECT 'unterminated"), [("word", "SELECT"), ("string", "")])
+        self.assertEqual(shape("SELECT 1 -- comment without newline"), [("word", "SELECT"), ("punct", "1")])
+        self.assertEqual(shape('SELECT "a""b", `c``d` FROM data'),
+                         [("word", "SELECT"), ("quoted", 'a"b'), ("punct", ","), ("quoted", "c`d"),
+                          ("word", "FROM"), ("word", "data")])
+        self.assertEqual(shape("SELECT $1, $ FROM data"),
+                         [("word", "SELECT"), ("punct", "$"), ("punct", "1"), ("punct", ","),
+                          ("punct", "$"), ("word", "FROM"), ("word", "data")])
+        for sql in ("SELECT E'it\\'s' AS x FROM data", "SELECT X'4142' AS h, B'1010' AS b FROM data",
+                    "SELECT 1 -- trailing comment", "SELECT $1 FROM data", 'SELECT "a""b" FROM data'):
+            with self.subTest(sql=sql):
+                _validate_duckdb_sql(sql)
+
+    def test_file_reference_detection_edge_cases(self):
+        from lib.query import _looks_like_file_ref
+        for name in ("", "   ", "data", "data_2"):
+            with self.subTest(name=name):
+                self.assertFalse(_looks_like_file_ref(name))
+        for name in ("/etc/passwd", "dir\\file", "~/secret", "C:secret", "secret.csv", "data.parquet"):
+            with self.subTest(name=name):
+                self.assertTrue(_looks_like_file_ref(name))
+
+    def test_duckdb_explain_verbose_and_nested_option_parens(self):
+        from lib.query import _validate_duckdb_sql
+        for sql in ("EXPLAIN VERBOSE SELECT * FROM data",
+                    "EXPLAIN (FORMAT (json)) SELECT * FROM data",
+                    "EXPLAIN (FORMAT json) SELECT * FROM data"):
+            with self.subTest(sql=sql):
+                _validate_duckdb_sql(sql)
+        with self.assertRaises(DataError) as error:
+            _validate_duckdb_sql("EXPLAIN (ANALYZE (SELECT 1)) SELECT * FROM data")
+        self.assertEqual(error.exception.code, "unsafe_sql")
+
+    def test_duckdb_sql_length_limit_is_enforced(self):
+        from lib.query import _validate_duckdb_sql
+        with self.assertRaises(DataError) as error:
+            _validate_duckdb_sql("SELECT " + "x" * 70000)
+        self.assertEqual(error.exception.code, "resource_limit")
+        self.assertIn("65536", error.exception.args[0])
+        _validate_duckdb_sql("SELECT " + "x" * 65500)
+
+    def test_duckdb_read_options_cover_tsv_and_custom_delimiters(self):
+        from lib.query import _duckdb_read_options
+        tsv = self.write("plain.tsv", "id\tname\n1\ta\n")
+        jsonl = self.write("plain.jsonl", '{"id": 1}\n')
+        self.assertEqual(_duckdb_read_options(DataSource(tsv)), "header=true, delim='\\t'")
+        self.assertEqual(_duckdb_read_options(DataSource(tsv, delimiter=",")), "header=true, delim=','")
+        self.assertEqual(_duckdb_read_options(DataSource(self.csv)), "header=true")
+        self.assertEqual(_duckdb_read_options(DataSource(self.csv, delimiter=";")), "header=true, delim=';'")
+        self.assertEqual(_duckdb_read_options(DataSource(self.csv, delimiter="'")), "header=true, delim=''''")
+        self.assertEqual(_duckdb_read_options(DataSource(jsonl)), "header=true")
+
+    def test_duckdb_interrupt_failure_still_reports_timeout(self):
+        from lib.query import _query_duckdb
+        source = DataSource(self.csv)
+        attempted = []
+
+        class Cursor:
+            description = [("n", None)]
+
+            def fetchmany(self, n):
+                return [(4,)]
+
+            def close(self):
+                pass
+
+        class FakeConn:
+            def execute(self, sql, params=None):
+                if "LIMIT 0" in sql:
+                    return SimpleNamespace(description=[("id", None), ("team", None)])
+                if "CREATE VIEW" in sql or "PRAGMA" in sql or sql.startswith("SET"):
+                    return SimpleNamespace(description=[])
+                return Cursor()
+
+            def interrupt(self):
+                attempted.append(True)
+                raise RuntimeError("connection already closed")
+
+            def close(self):
+                pass
+
+        args = SimpleNamespace(table=None, sql="SELECT count(*) AS n FROM data", limit=10, cell_chars=200,
+                               where=None, select=None, group_by=None, agg=None, order_by=None)
+        with patch("lib.query.DUCKDB_TIMEOUT", .02), \
+                patch("lib.query.threading.Timer", ImmediateTimer), \
+                patch("lib.query.importlib.import_module",
+                      return_value=SimpleNamespace(connect=lambda path: FakeConn())):
+            with self.assertRaises(DataError) as error:
+                _query_duckdb(source, args)
+        self.assertEqual(error.exception.code, "query_timeout")
+        self.assertIn("0.02-second", error.exception.args[0])
+        self.assertTrue(attempted)
+
+    def test_duckdb_execute_exception_after_timeout_reports_timeout(self):
+        class FakeConn:
+            def execute(self, sql, params=None):
+                if "LIMIT 0" in sql:
+                    return SimpleNamespace(description=[("id", None), ("team", None)])
+                if "CREATE VIEW" in sql or "PRAGMA" in sql or sql.startswith("SET"):
+                    return SimpleNamespace(description=[])
+                raise RuntimeError("interrupted")
+
+            def interrupt(self):
+                pass
+
+            def close(self):
+                pass
+
+        fake = SimpleNamespace(connect=lambda path: FakeConn())
+        with patch("lib.query.DUCKDB_TIMEOUT", .02), \
+                patch("lib.query.threading.Timer", ImmediateTimer), \
+                patch("lib.query.importlib.import_module", return_value=fake):
+            code, result, _ = self._run_main("query", str(self.csv), "--engine", "duckdb",
+                                             "--sql", "SELECT * FROM data")
+        self.assertEqual(code, 2)
+        self.assertEqual(result["error"]["code"], "query_timeout")
+        self.assertIn("0.02-second", result["error"]["message"])
+
+    def test_duckdb_execute_limit_and_memory_guards(self):
+        from lib.query import _duckdb_execute
+
+        class LimitCursor:
+            description = [("n", None)]
+            def __init__(self):
+                self.batches = [[(1,)], [(2,)], []]
+            def fetchmany(self, n):
+                return self.batches.pop(0) if self.batches else []
+            def close(self):
+                pass
+
+        class Conn:
+            def __init__(self, cursor):
+                self.cursor = cursor
+            def execute(self, sql, params=None):
+                return self.cursor
+            def close(self):
+                pass
+
+        result = _duckdb_execute(Conn(LimitCursor()), "SELECT n FROM data", [],
+                                 SimpleNamespace(limit=1, cell_chars=200))
+        self.assertEqual(result["rows"], [{"n": 1}])
+        self.assertTrue(result["truncated"])
+        self.assertFalse(result["memory_limited"])
+        self.assertFalse(result["output_truncated"])
+
+        blob = b"\x00" * 500000
+        class BigCursor:
+            description = [("v", None)]
+            def __init__(self):
+                self.rows = [[(blob,)] for _ in range(20)]
+            def fetchmany(self, n):
+                return self.rows.pop(0) if self.rows else []
+            def close(self):
+                pass
+
+        result = _duckdb_execute(Conn(BigCursor()), "SELECT v FROM data", [],
+                                 SimpleNamespace(limit=100, cell_chars=2000000))
+        self.assertTrue(result["memory_limited"])
+        self.assertTrue(result["truncated"])
+        self.assertTrue(result["output_truncated"])
+        self.assertLess(len(result["rows"]), 20)
+        self.assertGreater(len(result["rows"]), 0)
+        self.assertEqual(len(result["rows"][0]["v"]), 1000000)
+
+    def test_duckdb_single_jsonl_and_json_views(self):
+        from lib.query import _query_duckdb
+
+        def run(path):
+            statements = []
+
+            class Cursor:
+                description = [("n", None)]
+                def __init__(self):
+                    self.batches = [[(1,)], []]
+                def fetchmany(self, n):
+                    return self.batches.pop(0) if self.batches else []
+                def close(self):
+                    pass
+
+            class FakeConn:
+                def execute(self, sql, params=None):
+                    statements.append(sql)
+                    if "LIMIT 0" in sql:
+                        return SimpleNamespace(description=[("n", None)])
+                    if sql.startswith("CREATE VIEW") or sql.startswith("PRAGMA") or sql.startswith("SET"):
+                        return SimpleNamespace(description=[])
+                    return Cursor()
+                def close(self):
+                    pass
+
+            args = SimpleNamespace(table=None, sql="SELECT count(*) AS n FROM data", limit=10, cell_chars=200,
+                                   where=None, select=None, group_by=None, agg=None, order_by=None)
+            with patch("lib.query.importlib.import_module",
+                       return_value=SimpleNamespace(connect=lambda p: FakeConn())):
+                result = _query_duckdb(DataSource(path), args)
+            return result, statements
+
+        jsonl = self.write("rows.jsonl", '{"id": 1}\n{"id": 2}\n')
+        result, statements = run(jsonl)
+        self.assertEqual(result["rows"], [{"n": 1}])
+        self.assertTrue(any(sql.startswith("CREATE VIEW data AS SELECT * FROM read_json_auto(")
+                            and "format='newline_delimited'" in sql for sql in statements))
+
+        document = self.write("rows.json", '[{"id": 1}]')
+        result, statements = run(document)
+        self.assertEqual(result["rows"], [{"n": 1}])
+        self.assertTrue(any(sql.startswith("CREATE VIEW data AS SELECT * FROM read_json_auto(")
+                            and "format='auto'" in sql for sql in statements))
+
+    def test_duckdb_rejects_xlsx_input_and_missing_sqlite_extension(self):
+        from lib.query import _query_duckdb
+        from test_formats import xlsx_bytes
+
+        class Conn:
+            def __init__(self, fail_load=False):
+                self.fail_load = fail_load
+                self.statements = []
+            def execute(self, sql, params=None):
+                self.statements.append(sql)
+                if self.fail_load and sql.startswith("LOAD"):
+                    raise RuntimeError('Extension "sqlite" not found')
+                return SimpleNamespace(description=[])
+            def close(self):
+                pass
+
+        args = SimpleNamespace(table=None, sql="SELECT count(*) AS n FROM data", limit=10, cell_chars=200,
+                               where=None, select=None, group_by=None, agg=None, order_by=None)
+        sheet = '<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c></row>'
+        book = self.write("book.xlsx", xlsx_bytes((("S", sheet),)))
+        with patch("lib.query.importlib.import_module",
+                   return_value=SimpleNamespace(connect=lambda path: Conn())):
+            with self.assertRaises(DataError) as error:
+                _query_duckdb(DataSource(book), args)
+        self.assertEqual(error.exception.code, "unsupported_operation")
+        self.assertIn("DuckDB engine supports CSV/TSV/JSONL/JSON/SQLite/Parquet inputs.", error.exception.args[0])
+
+        database = self.database()
+        sqlite_args = SimpleNamespace(table="users", sql="SELECT count(*) AS n FROM data", limit=10, cell_chars=200,
+                                      where=None, select=None, group_by=None, agg=None, order_by=None)
+        with patch("lib.query.importlib.import_module",
+                   return_value=SimpleNamespace(connect=lambda path: Conn(fail_load=True))):
+            with self.assertRaises(DataError) as error:
+                _query_duckdb(DataSource(database), sqlite_args)
+        self.assertEqual(error.exception.code, "optional_dependency_missing")
+        self.assertIn("DuckDB sqlite extension is not installed locally", error.exception.args[0])
+        self.assertIn("--engine sqlite", error.exception.args[0])
+
+    def test_duckdb_multi_encoding_and_json_view(self):
+        gb = self.write("gb.csv", "id,name\n1,中文\n", "gb18030")
+        result, _ = self.invoke("query", self.csv, "--also", gb, "--engine", "duckdb", "--sql", "SELECT 1 AS n",
+                                ok=False)
+        self.assertEqual(result["error"]["code"], "encoding_error")
+        self.assertIn("DuckDB CSV reader requires UTF-8", result["error"]["message"])
+
+        extra = self.write("extra.json", '[{"id": 1}]')
+        statements = []
+
+        class Cursor:
+            description = [("n", None)]
+            def __init__(self):
+                self.batches = [[(1,)], []]
+            def fetchmany(self, n):
+                return self.batches.pop(0) if self.batches else []
+            def close(self):
+                pass
+
+        class FakeConn:
+            def execute(self, sql, params=None):
+                statements.append(sql)
+                if "LIMIT 0" in sql:
+                    return SimpleNamespace(description=[("id", None)])
+                if sql.startswith("CREATE VIEW") or sql.startswith("PRAGMA") or sql.startswith("SET"):
+                    return SimpleNamespace(description=[])
+                return Cursor()
+            def close(self):
+                pass
+
+        fake = SimpleNamespace(connect=lambda path: FakeConn())
+        with patch("lib.query.importlib.import_module", return_value=fake):
+            code, result, _ = self._run_main("query", str(self.csv), "--also", str(extra), "--engine", "duckdb",
+                                             "--sql", "SELECT count(*) AS n FROM data JOIN data_2 USING (id)")
+        self.assertEqual(code, 0)
+        self.assertEqual(result["rows"], [{"n": 1}])
+        self.assertTrue(any(sql.startswith("CREATE VIEW data_2 AS SELECT * FROM read_json_auto(")
+                            and "format='auto'" in sql for sql in statements))
+
+    def test_duckdb_multi_primary_sqlite_without_table_uses_no_view(self):
+        from lib.query import _query_duckdb_multi
+        database = self.database()
+        statements = []
+
+        class Cursor:
+            description = [("n", None)]
+            def __init__(self):
+                self.batches = [[(1,)], []]
+            def fetchmany(self, n):
+                return self.batches.pop(0) if self.batches else []
+            def close(self):
+                pass
+
+        class FakeConn:
+            def execute(self, sql, params=None):
+                statements.append(sql)
+                if "LIMIT 0" in sql:
+                    return SimpleNamespace(description=[("id", None)])
+                if (sql.startswith("CREATE VIEW") or sql.startswith("PRAGMA") or sql.startswith("SET")
+                        or sql.startswith("LOAD") or sql.startswith("ATTACH")):
+                    return SimpleNamespace(description=[])
+                return Cursor()
+            def close(self):
+                pass
+
+        args = SimpleNamespace(table=None, sql="SELECT count(*) AS n FROM data_2", limit=10, cell_chars=200,
+                               where=None, select=None, group_by=None, agg=None, order_by=None)
+        sources = [DataSource(database), DataSource(self.csv)]
+        with patch("lib.query.importlib.import_module",
+                   return_value=SimpleNamespace(connect=lambda path: FakeConn())):
+            result = _query_duckdb_multi(sources, ["data", "data_2"], args)
+        self.assertEqual(result["rows"], [{"n": 1}])
+        self.assertIsNone(sources[0].table)
+        self.assertTrue(any(sql.startswith("ATTACH") and " AS srcdb " in sql for sql in statements))
+        self.assertFalse(any(sql.startswith("CREATE VIEW data ") for sql in statements))
+
+    def test_duckdb_multi_secondary_sqlite_table_and_extension_errors(self):
+        from lib.query import _query_duckdb_multi
+        two = self.directory / "two.sqlite"
+        with closing(sqlite3.connect(two)) as connection, connection:
+            connection.execute("CREATE TABLE a(x)")
+            connection.execute("CREATE TABLE b(y)")
+        one = self.directory / "one.sqlite"
+        with closing(sqlite3.connect(one)) as connection, connection:
+            connection.execute("CREATE TABLE a(x)")
+        args = SimpleNamespace(table=None, sql="SELECT 1 AS n FROM data", limit=10, cell_chars=200,
+                               where=None, select=None, group_by=None, agg=None, order_by=None)
+
+        class FakeConn:
+            def __init__(self, fail_load=False):
+                self.fail_load = fail_load
+                self.statements = []
+            def execute(self, sql, params=None):
+                self.statements.append(sql)
+                if self.fail_load and sql.startswith("LOAD"):
+                    raise RuntimeError('Extension "sqlite" not found')
+                return SimpleNamespace(description=[])
+            def close(self):
+                pass
+
+        fake = SimpleNamespace(connect=lambda path: FakeConn())
+        with patch("lib.query.importlib.import_module", return_value=fake):
+            with self.assertRaises(DataError) as error:
+                _query_duckdb_multi([DataSource(self.csv), DataSource(two)], ["data", "data_2"], args)
+        self.assertEqual(error.exception.code, "table_required")
+        self.assertIn("Secondary SQLite input data_2 has multiple tables/views", error.exception.args[0])
+        self.assertIn("--table applies only to the primary input", error.exception.args[0])
+
+        failing = FakeConn(fail_load=True)
+        with patch("lib.query.importlib.import_module",
+                   return_value=SimpleNamespace(connect=lambda path: failing)):
+            with self.assertRaises(DataError) as error:
+                _query_duckdb_multi([DataSource(self.csv), DataSource(one)], ["data", "data_2"], args)
+        self.assertEqual(error.exception.code, "optional_dependency_missing")
+        self.assertIn("DuckDB sqlite extension is not installed locally", error.exception.args[0])
+
+    def test_duckdb_multi_view_error_becomes_structured_sql_error(self):
+        extra = self.write("extra.csv", "id,v\n1,x\n")
+
+        class FakeConn:
+            def execute(self, sql, params=None):
+                if sql.startswith("CREATE VIEW data_2"):
+                    raise RuntimeError("Catalog Error: duplicate view")
+                return SimpleNamespace(description=[])
+            def close(self):
+                pass
+
+        fake = SimpleNamespace(connect=lambda path: FakeConn())
+        with patch("lib.query.importlib.import_module", return_value=fake):
+            code, result, _ = self._run_main("query", str(self.csv), "--also", str(extra), "--engine", "duckdb",
+                                             "--sql", "SELECT 1 AS n FROM data")
+        self.assertEqual(code, 2)
+        self.assertEqual(result["error"]["code"], "sql_error")
+        self.assertIn("Catalog Error: duplicate view", result["error"]["message"])
+
+    def test_parquet_with_sqlite_engine_reports_missing_duckdb(self):
+        parquet = self.write("data.parquet", "not-a-real-parquet")
+        result, _ = self.invoke("query", parquet, "--engine", "sqlite", "--sql", "SELECT 1 AS n", ok=False)
+        self.assertEqual(result["error"]["code"], "optional_dependency_missing")
+        self.assertIn("Parquet queries require --engine duckdb", result["error"]["message"])
+        result, _ = self.invoke("query", self.csv, "--also", parquet, "--engine", "sqlite",
+                                "--sql", "SELECT 1 AS n", ok=False)
+        self.assertEqual(result["error"]["code"], "optional_dependency_missing")
+        self.assertIn("Parquet queries require --engine duckdb", result["error"]["message"])
+
+    def test_query_direct_rejects_unknown_table_for_file_input(self):
+        args = SimpleNamespace(sql="SELECT 1", where=None, select=None, group_by=None, agg=None, order_by=None,
+                               also=None, engine="auto", table="other", max_load_rows=100, limit=10, cell_chars=200)
+        with self.assertRaises(DataError) as error:
+            run_query(DataSource(self.csv), args)
+        self.assertEqual(error.exception.code, "unknown_table")
+        self.assertIn("File inputs are loaded into the table named data.", error.exception.args[0])
+
+
+class TestCommonHelpers(CliCase):
+    def test_value_digest_normalizes_bytes_and_non_finite_floats(self):
+        from lib.common import value_digest
+        self.assertEqual(value_digest(b"\x01\x02"), value_digest({"bytes": "0102"}))
+        self.assertNotEqual(value_digest(b"\x01\x02"), value_digest("0102"))
+        self.assertEqual(value_digest(float("nan")), value_digest(None))
+        self.assertEqual(value_digest(float("inf")), value_digest(None))
+        self.assertNotEqual(value_digest(float("-inf")), value_digest(0))
+        self.assertEqual(len(value_digest(b"\xff", hash_key=b"k" * 16)), 16)
+
+    def test_value_shape_handles_none_and_whitespace(self):
+        from lib.common import value_shape
+        self.assertEqual(value_shape(None), "")
+        self.assertEqual(value_shape(" \t\n"), "")
+        self.assertEqual(value_shape(12345), "99999")
+
+    def test_timestamp_parses_offsets_and_rejects_invalid_values(self):
+        from lib.common import timestamp
+        self.assertIsNone(timestamp(123))
+        self.assertIsNone(timestamp(None))
+        self.assertIsNone(timestamp("01/Foo/2026:00:00:00 +0000"))
+        self.assertEqual(timestamp("2026-01-02T03:04:05+0530"), "2026-01-01T21:34:05Z")
+        self.assertEqual(timestamp("2026-01-02 03:04:05-0500"), "2026-01-02T08:04:05Z")
+        self.assertIsNone(timestamp("2026-13-45"))
+        self.assertIsNone(timestamp("2026-02-30T00:00:00Z"))
+
+    def test_typed_json_bytes_non_finite_numbers_and_long_digits(self):
+        from lib.common import typed
+        self.assertEqual(typed({"a": [1, 2]}), ("string", '{"a":[1,2]}'))
+        self.assertEqual(typed([1, "x"]), ("string", '[1,"x"]'))
+        self.assertEqual(typed(b"\x01\xff"), ("string", "01ff"))
+        self.assertEqual(typed(float("inf")), ("null", None))
+        self.assertEqual(typed(float("nan")), ("null", None))
+        huge = 10 ** 400
+        self.assertEqual(typed(huge), ("string", str(huge)))
+        digits = "9" * 309
+        self.assertEqual(typed(digits), ("string", digits))
+        self.assertEqual(typed("9223372036854775808"), ("int", 9223372036854775808))
+
+    def test_sanitize_marks_tuples_and_non_finite_floats_as_changed(self):
+        from lib.common import sanitize
+        changed = []
+        self.assertEqual(sanitize((1, "a"), 10, changed=changed), [1, "a"])
+        self.assertEqual(changed, [True])
+        changed = []
+        self.assertEqual(sanitize({"v": float("nan"), "w": float("inf")}, 10, changed=changed),
+                         {"v": None, "w": None})
+        self.assertEqual(changed, [True, True])
+        self.assertIsNone(sanitize(float("-inf"), 10))
+        self.assertIsNone(sanitize(float("nan"), 10))
+
+    def test_json_default_serializes_temporal_and_fallback_values(self):
+        from lib.common import _json_default
+        self.assertEqual(_json_default(datetime.datetime(2026, 1, 2, 3, 4, 5)), "2026-01-02T03:04:05")
+        self.assertEqual(_json_default(datetime.date(2026, 1, 2)), "2026-01-02")
+        self.assertEqual(_json_default(datetime.time(3, 4, 5)), "03:04:05")
+
+        class Custom:
+            def __str__(self):
+                return "custom-value"
+
+        self.assertEqual(_json_default(Custom()), "custom-value")
+
+    def test_render_fallback_drops_message_halved_to_empty(self):
+        from lib.common import render
+        text = render({"ok": False, "error": {"code": "bad", "message": "x"}}, 10)
+        result = json.loads(text)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], {"code": "bad"})
+        self.assertTrue(result["output_truncated"])
+        self.assertIn("--max-chars", result["message"])
