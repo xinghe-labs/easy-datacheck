@@ -13,7 +13,8 @@ jobs:
         include:
           - os: ubuntu-latest
             python: "3.11"
-          - os: ubuntu-latest
+          # ubuntu-latest is Ubuntu 26.04, which has no Python 3.9 in the tool cache.
+          - os: ubuntu-24.04
             python: "3.9"
           - os: macos-latest
             python: "3.9"
