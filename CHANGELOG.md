@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.2.4 (2026-12-22)
+
+### Fixed
+
+- `profile <log> --strict-privacy` no longer silently ignores the flag: each group's `signature`, `sample` and `root_cause` and the `first_error` text become `[STRICT_PRIVACY]` while counts, severities, `sample_truncated` and timestamps remain, and the result adds `strict_privacy: true`.
+- Corrupt `.xlsx.gz` deflate streams and XLSX ZIP entry names that are not valid UTF-8 now return structured `invalid_xlsx` errors instead of `internal_error` or `encoding_error`; the ZIP reader catches `zlib.error` and `ValueError` during archive construction and entry reads.
+- A DuckDB multi-source secondary SQLite input with no tables/views now reports "has no tables/views" instead of "has multiple tables/views".
+
+### Added
+
+- Regression tests for the last two uncovered lines of `scripts/lib`: the outer XLSX XML/`ValueError` handler (reached by a worksheet entry whose local header name carries the UTF-8 flag with invalid bytes) and the DuckDB multi-source unknown primary `--table` error. `scripts/lib` line coverage reaches 100%.
+- Tests for corrupt XLSX entry names and gzip streams, log-profile strict privacy, and the documented `allowed` string matching.
+
+### Changed
+
+- `references/CHECK.md` documents that `allowed` compares strings after trimming and case-insensitively and matches numeric equivalents (`1` and `1.0`); `references/PROFILE.md`, `references/ERRORS.md`, `SKILL.md` and both READMEs describe the log-profile strict-privacy placeholders and the updated XLSX/`table_required` wording.
+
 ## v0.2.3 (2026-12-22)
 
 ### Added

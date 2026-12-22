@@ -26,7 +26,7 @@ Every failure prints one UTF-8 JSON envelope on stdout (diagnostics on stderr) w
 | `unsupported_operation` | The chosen command/engine cannot read this format (for example XLSX in DuckDB mode, `logs` on non-log input, `--also` with non-log shards). Use `--engine sqlite` or a supported input. |
 | `encoding_error` | Input is not UTF-8, UTF-16 (with BOM) or GB18030/GBK, or DuckDB received a non-UTF-8 CSV/TSV/JSON/JSONL. Transcode the file or use `--engine sqlite`. |
 | `invalid_json` | Malformed JSON document/record. Repair the file or use valid JSONL records. |
-| `invalid_xlsx` | Corrupt workbook, XML or entry over the 64 MiB cap. Re-export the workbook. |
+| `invalid_xlsx` | Corrupt workbook ZIP, gzip stream, entry name or XML, or an entry over the 64 MiB cap. Re-export the workbook. |
 | `invalid_rule` | Bad `--rule` shorthand/object or rules file (syntax, regex, threshold, unknown column). Syntax is checked before any row is read; unknown columns list the available columns. |
 | `unknown_column` | `--select`/`--where`/`--agg`/`--order-by`/`--col` names a missing column or unmatched glob. |
 | `invalid_query` | `--select` excluded every column, or `--select`/`--group-by`/`--agg` combination is inconsistent. |
@@ -38,7 +38,7 @@ Every failure prints one UTF-8 JSON envelope on stdout (diagnostics on stderr) w
 | `empty_input` | Query input has no columns. |
 | `ambiguous_columns` | SQLite import saw column names that collide ignoring ASCII case (JSON/CSV). |
 | `unknown_table` | `--table` names a missing SQLite table/view; file inputs only accept `data`. |
-| `table_required` | SQLite database has zero or multiple tables/views and no `--table`; `query --also` secondary SQLite source has several tables. Run `profile` to list them. |
+| `table_required` | SQLite database has zero or multiple tables/views and no `--table`; `query --also` secondary SQLite source does not have exactly one table/view. Run `profile` to list them. |
 | `unknown_sheet` | XLSX worksheet name does not exist; inspect `sheets` in a `profile` result. |
 | `invalid_time` | `--since`/`--until` is not ISO, or `--since` is after `--until`. |
 | `invalid_regex` | `--grep` is not a valid Python regular expression. |

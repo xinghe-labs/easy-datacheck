@@ -1426,6 +1426,43 @@ class TestQuery(CliCase):
         self.assertEqual(error.exception.code, "optional_dependency_missing")
         self.assertIn("DuckDB sqlite extension is not installed locally", error.exception.args[0])
 
+    def test_duckdb_multi_secondary_sqlite_without_tables_names_the_mount(self):
+        from lib.query import _query_duckdb_multi
+        empty = self.directory / "empty.sqlite"
+        with closing(sqlite3.connect(empty)):
+            pass
+        args = SimpleNamespace(table=None, sql="SELECT 1 AS n FROM data", limit=10, cell_chars=200,
+                               where=None, select=None, group_by=None, agg=None, order_by=None)
+
+        class FakeConn:
+            def execute(self, sql, params=None):
+                return SimpleNamespace(description=[])
+            def close(self):
+                pass
+
+        fake = SimpleNamespace(connect=lambda path: FakeConn())
+        with patch("lib.query.importlib.import_module", return_value=fake):
+            with self.assertRaises(DataError) as error:
+                _query_duckdb_multi([DataSource(self.csv), DataSource(empty)], ["data", "data_2"], args)
+        self.assertEqual(error.exception.code, "table_required")
+        self.assertIn("Secondary SQLite input data_2 has no tables/views", error.exception.args[0])
+        self.assertIn("--table applies only to the primary input", error.exception.args[0])
+
+    def test_duckdb_multi_primary_unknown_table_is_reported(self):
+        class FakeConn:
+            def execute(self, sql, params=None):
+                return SimpleNamespace(description=[])
+            def close(self):
+                pass
+
+        fake = SimpleNamespace(connect=lambda path: FakeConn())
+        with patch("lib.query.importlib.import_module", return_value=fake):
+            code, result, _ = self._run_main("query", str(self.database()), "--also", str(self.csv),
+                                             "--engine", "duckdb", "--table", "missing", "--sql", "SELECT 1 AS n")
+        self.assertEqual(code, 2)
+        self.assertEqual(result["error"]["code"], "unknown_table")
+        self.assertIn("Table/view does not exist: missing", result["error"]["message"])
+
     def test_duckdb_multi_view_error_becomes_structured_sql_error(self):
         extra = self.write("extra.csv", "id,v\n1,x\n")
 

@@ -22,7 +22,7 @@ from .query import query
 from .sample import sample
 from .source import DataSource
 
-__version__ = "0.2.3"
+__version__ = "0.2.4"
 
 
 class Parser(argparse.ArgumentParser):

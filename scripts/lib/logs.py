@@ -414,15 +414,28 @@ def analyze_logs(source, args, profile=False):
             group["last_seen"] = max(group["last_seen"], time, key=time_key) if group["last_seen"] else time
     if first_error is None:
         first_error = first_error_untimed
+    strict_privacy = bool(getattr(args, "strict_privacy", False))
     top = args.top_k if profile else min(args.top, args.limit)
+    top_groups = sorted(groups.values(), key=lambda value: (-value["count"], value["signature"]))[:top]
+    if strict_privacy:
+        for group in top_groups:
+            group["signature"] = "[STRICT_PRIVACY]"
+            group["sample"] = "[STRICT_PRIVACY]"
+            if group.get("root_cause") is not None:
+                group["root_cause"] = "[STRICT_PRIVACY]"
+        if first_error is not None:
+            first_error["signature"] = "[STRICT_PRIVACY]"
+            first_error["sample"] = "[STRICT_PRIVACY]"
     result = {**source.metadata(), "line_count": None if reader.truncated else reader.lines,
               "scanned_lines": reader.lines, "truncated": reader.truncated, "event_count": events,
               "matched_events": matched, "time_range": {"first": first, "last": last},
               "severity_counts": dict(severities), "oversized_lines": reader.oversized_lines,
               "groups_approximate": approximate, "groups_truncated": len(groups) > top,
-              "groups": sorted(groups.values(), key=lambda value: (-value["count"], value["signature"]))[:top],
+              "groups": top_groups,
               "first_error": first_error,
               "redacted": redact_secrets}
+    if strict_privacy:
+        result["strict_privacy"] = True
     if trace is not None:
         timed = sorted((item for item in timeline if item[1]["time"] is not None),
                        key=lambda item: (time_key(item[1]["time"]), item[0]))

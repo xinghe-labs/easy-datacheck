@@ -227,6 +227,48 @@ class TestLogs(CliCase):
         self.assertTrue(result["truncated"])
         self.assertIsNone(result["line_count"])
 
+    def test_profile_strict_privacy_hides_log_text_but_keeps_counts(self):
+        path = self.write("privacy.log",
+                          "2026-12-22 10:00:00 ERROR request failed for user alice@example.com password=hunter2\n"
+                          "java.lang.IllegalStateException: boom\n"
+                          "\tat com.example.Service.run(Service.java:10)\n"
+                          "Caused by: java.io.IOException: disk /var/secret/data\n"
+                          "2026-12-22 10:00:01 WARN slow request id=42\n"
+                          "2026-12-22 10:00:02 ERROR simple failure id=7\n")
+        result, run = self.invoke("profile", path, "--strict-privacy")
+        self.assertTrue(result["strict_privacy"])
+        self.assertEqual(result["event_count"], 3)
+        self.assertEqual(result["severity_counts"], {"ERROR": 2, "WARN": 1})
+        self.assertEqual(result["matched_events"], 2)
+        self.assertEqual(result["time_range"], {"first": "2026-12-22T10:00:00Z", "last": "2026-12-22T10:00:02Z"})
+        self.assertEqual(len(result["groups"]), 2)
+        group, plain = result["groups"]
+        self.assertEqual(group["severity"], "ERROR")
+        self.assertEqual(group["count"], 1)
+        self.assertEqual(group["first_seen"], "2026-12-22T10:00:00Z")
+        self.assertEqual(group["signature"], "[STRICT_PRIVACY]")
+        self.assertEqual(group["sample"], "[STRICT_PRIVACY]")
+        self.assertEqual(group["root_cause"], "[STRICT_PRIVACY]")
+        self.assertEqual(plain["signature"], "[STRICT_PRIVACY]")
+        self.assertEqual(plain["sample"], "[STRICT_PRIVACY]")
+        self.assertNotIn("root_cause", plain)
+        self.assertEqual(result["first_error"]["signature"], "[STRICT_PRIVACY]")
+        self.assertEqual(result["first_error"]["sample"], "[STRICT_PRIVACY]")
+        for text in ("alice@example.com", "hunter2", "IllegalStateException", "Service.java", "/var/secret/data",
+                     "simple failure"):
+            self.assertNotIn(text, run.stdout)
+        control, control_run = self.invoke("profile", path)
+        self.assertNotIn("strict_privacy", control)
+        self.assertIn("IllegalStateException", control_run.stdout)
+        self.assertIn("alice@example.com", control_run.stdout)
+        self.assertIn("alice@example.com", control["first_error"]["signature"])
+
+        quiet = self.write("quiet.log", "2026-12-22 10:00:00 INFO ready\n")
+        empty, _ = self.invoke("profile", quiet, "--strict-privacy")
+        self.assertTrue(empty["strict_privacy"])
+        self.assertEqual(empty["groups"], [])
+        self.assertIsNone(empty["first_error"])
+
     def test_scan_cap_marks_a_buffered_stack_sample_as_potentially_incomplete(self):
         path = self.write("capped-stack.log", "2026-01-01T00:00:00Z INFO import starting\n"
                           "2026-01-01T00:00:01Z ERROR import failed request_id=batch-1\n"

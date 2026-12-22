@@ -669,6 +669,20 @@ class TestCheck(CliCase):
         self.assertFalse(flag["passed"])
         self.assertEqual(flag["failed_rows"], 1)
 
+    def test_allowed_strings_match_trimmed_and_case_insensitively(self):
+        path = self.write("status.csv", "status,code\nOPEN,1\nopen,1.0\n Closed ,2\nOther,2\n")
+        payload, _ = self.run_check(
+            path,
+            "--rule", "allowed:status:OPEN,closed",
+            "--rule", "allowed:code:1,2",
+            expected=1,
+        )
+        status, code = payload["results"]
+        self.assertFalse(status["passed"])
+        self.assertEqual(status["failed_rows"], 1)
+        self.assertEqual(status["examples"], [{"row": 4, "value": "Other"}])
+        self.assertTrue(code["passed"])
+
     def test_sqlite_table_and_xlsx_sheet(self):
         database = self.database()
         payload, _ = self.run_check(database, "--table", "users", "--rule", "not_null:name", expected=1)

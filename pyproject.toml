@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "easy-datacheck"
-version = "0.2.3"
+version = "0.2.4"
 description = "Offline data profiling, rule checks, PII scanning, read-only queries, sampling, diff/drift and log triage."
 readme = "README.md"
 license = "MIT"

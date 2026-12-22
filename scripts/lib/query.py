@@ -773,7 +773,11 @@ def _query_duckdb_multi(sources, names, args):
                                 source.table = choose_table(sqlite_conn, args.table if index == 1 else None)
                             except DataError as exc:
                                 if index > 1 and exc.code == "table_required":
-                                    raise DataError("table_required", "Secondary SQLite input " + name + " has multiple tables/views; --table applies only to the primary input. Export the needed table to CSV/JSONL first.") from exc
+                                    detail = ("has multiple tables/views" if len(table_names(sqlite_conn)) > 1
+                                              else "has no tables/views")
+                                    raise DataError("table_required", "Secondary SQLite input " + name + " " + detail
+                                                    + "; --table applies only to the primary input. "
+                                                    "Export the needed table to CSV/JSONL first.") from exc
                                 raise
                     try:
                         connection.execute("LOAD sqlite;")

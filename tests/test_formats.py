@@ -5,8 +5,10 @@ import json
 import io
 import re
 import sqlite3
+import struct
 import sys
 import zipfile
+import zlib
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -70,6 +72,38 @@ def xlsx_bytes(sheets, shared=None):
                 '<?xml version="1.0"?><worksheet xmlns="%s"><sheetData>%s</sheetData></worksheet>'
                 % (XLSX_MAIN, rows))
     return buffer.getvalue()
+
+
+def xlsx_entry_name_position(data, part, central=False):
+    """Return (name offset, flag offset) for one entry's stored name in a local or central header."""
+    signature = b"PK\x01\x02" if central else b"PK\x03\x04"
+    position = 0
+    while True:
+        start = data.index(signature, position)
+        if central:
+            length = struct.unpack_from("<H", data, start + 28)[0]
+            name_at, flags_at = start + 46, start + 8
+        else:
+            length = struct.unpack_from("<H", data, start + 26)[0]
+            name_at, flags_at = start + 30, start + 6
+        if data[name_at:name_at + length] == part.encode("ascii"):
+            return name_at, flags_at
+        position = start + 4
+
+
+def xlsx_with_invalid_utf8_name(data, part, central=False):
+    """Mark one stored ZIP entry name as UTF-8 and replace its first byte with invalid UTF-8."""
+    corrupted = bytearray(data)
+    name_at, flags_at = xlsx_entry_name_position(corrupted, part, central)
+    struct.pack_into("<H", corrupted, flags_at, struct.unpack_from("<H", corrupted, flags_at)[0] | 0x800)
+    corrupted[name_at] = 0xFF
+    return bytes(corrupted)
+
+
+def corrupt_gzip_deflate(data):
+    """A gzip member whose deflate block type is reserved (3), which raises zlib.error on read."""
+    header = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03"
+    return header + b"\x07" + struct.pack("<II", zlib.crc32(data) & 0xFFFFFFFF, len(data) & 0xFFFFFFFF)
 
 
 class FakeCursor:
@@ -789,6 +823,30 @@ class TestFormats(CliCase):
         result, _ = self.invoke("profile", self.write("mismatch.xlsx", bytes(data)), ok=False)
         self.assertEqual(result["error"]["code"], "invalid_xlsx")
         self.assertTrue(result["error"]["message"].startswith("Cannot read XLSX workbook:"))
+
+    def test_xlsx_invalid_utf8_entry_names_are_structured_invalid_xlsx(self):
+        data = xlsx_bytes((("S", '<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c></row>'),))
+        cases = (
+            # The worksheet local header is decoded lazily while rows stream: the outer
+            # fallback still reports a structured invalid_xlsx error.
+            ("local-sheet.xlsx", "xl/worksheets/sheet1.xml", False, "Malformed XLSX XML:"),
+            ("local-workbook.xlsx", "xl/workbook.xml", False, "Malformed XLSX XML in xl/workbook.xml:"),
+            ("central-workbook.xlsx", "xl/workbook.xml", True, "Invalid XLSX ZIP archive:"),
+        )
+        for name, part, central, prefix in cases:
+            with self.subTest(name=name):
+                path = self.write(name, xlsx_with_invalid_utf8_name(data, part, central))
+                result, _ = self.invoke("profile", path, ok=False)
+                self.assertEqual(result["error"]["code"], "invalid_xlsx")
+                self.assertTrue(result["error"]["message"].startswith(prefix), result["error"]["message"])
+
+    def test_xlsx_gz_corrupt_deflate_stream_is_structured_invalid_xlsx(self):
+        data = xlsx_bytes((("S", '<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c></row>'),))
+        path = self.write("broken-stream.xlsx.gz", corrupt_gzip_deflate(data))
+        result, _ = self.invoke("profile", path, ok=False)
+        self.assertEqual(result["error"]["code"], "invalid_xlsx")
+        self.assertTrue(result["error"]["message"].startswith("Invalid XLSX ZIP archive:"), result["error"]["message"])
+        self.assertIn("invalid block type", result["error"]["message"])
 
     def test_xlsx_entry_size_limits_are_enforced(self):
         from lib.common import DataError

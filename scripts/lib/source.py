@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import zipfile
+import zlib
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from pathlib import Path
@@ -641,7 +642,8 @@ class DataSource:
         try:
             try:
                 archive = zipfile.ZipFile(stream)
-            except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, RuntimeError, NotImplementedError, EOFError) as exc:
+            except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, RuntimeError, NotImplementedError,
+                    EOFError, ValueError, zlib.error) as exc:
                 raise DataError("invalid_xlsx", "Invalid XLSX ZIP archive: " + str(exc)) from exc
             with archive:
                 try:
@@ -683,7 +685,8 @@ class DataSource:
                     raise
                 except (ET.ParseError, LookupError, ValueError) as exc:
                     raise DataError("invalid_xlsx", "Malformed XLSX XML: " + str(exc)) from exc
-                except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, RuntimeError, NotImplementedError, EOFError) as exc:
+                except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, RuntimeError, NotImplementedError,
+                        EOFError, zlib.error) as exc:
                     raise DataError("invalid_xlsx", "Cannot read XLSX workbook: " + str(exc)) from exc
         finally:
             stream.close()

@@ -37,7 +37,7 @@ Rule syntax is validated before the first row is read: invalid JSON, missing fie
 | `type:col:int` / `float` / `number` / `bool` / `datetime` / `string` | non-null kinds must match; `int` is int only, `float` and `number` accept int+float |
 | `min:col:0` / `max:col:100` | all non-null values are numeric and within the bound |
 | `regex:col:pattern` | `re.search` on `str(value)`; the pattern may contain `:` (split at the first two colons) |
-| `allowed:col:a,b,c` | non-null values match an allowed string or numeric equivalent |
+| `allowed:col:a,b,c` | non-null values match an allowed value: strings compare after trimming and case-insensitively, and numeric equivalents match (`1` matches `1.0`) |
 | `required_columns:col1,col2` | every listed column appears in headers/observed keys |
 | `min_rows:1` / `max_rows:1000` | scanned row count within bounds |
 

@@ -70,7 +70,7 @@ pipx install .
 
 | 命令 | 用途 |
 | --- | --- |
-| `profile <path>` | 推断列类型、缺失率、去重/唯一性、标准差与 p25/p75/p99、零值/负值计数、`outliers` IQR 异常计数、字符串长度、低频/高频值、值形态、建议角色和异常标记（含 `mostly_numeric`）；查看 SQLite 表/视图、主键、索引；查看日志行数和时间范围；`--strict-privacy` 隐藏值、数值范围和异常计数但保留计数 |
+| `profile <path>` | 推断列类型、缺失率、去重/唯一性、标准差与 p25/p75/p99、零值/负值计数、`outliers` IQR 异常计数、字符串长度、低频/高频值、值形态、建议角色和异常标记（含 `mostly_numeric`）；查看 SQLite 表/视图、主键、索引；查看日志行数和时间范围；`--strict-privacy` 隐藏值、数值范围和异常计数但保留计数（日志画像中分组样本与签名替换为 `[STRICT_PRIVACY]`） |
 | `check <path>` | 按 `--rules`（JSON 文件，最大 1 MiB，读取前先检查大小）或可重复的 `--rule` 规则校验数据（`not_null`、`unique`、`max_null_rate`、`type`、`min`、`max`、`regex`、`allowed`、`required_columns`、`min_rows`、`max_rows`）；`--propose` 可从画像推断起始规则（`unique` 仅限键名形态的列，数值边界保持精确，`allowed` 的值超过 `--cell-chars` 时省略并给出警告，扫描被截断时不给边界规则）；通过退出 `0`，规则失败退出 `1`，错误退出 `2`（规则引用不存在的列属于 `invalid_rule`，并会列出可用列） |
 | `pii <path>` | 检测符合 Luhn 的卡号、IBAN（MOD-97）、CN 身份证（MOD 11-2）、邮箱、电话、SSN 与 IPv4（表格单元格或日志行）；示例脱敏、标记 PII 命名字段（含 `user_email`、`address_line_1` 等带前后缀的列名）；`--max-examples 0-5`、`--strict-privacy`、`--fail-on-pii`（命中即退出 `1`） |
 | `query <path>` | 执行只读 SELECT/WITH/EXPLAIN，或用筛选（`=`、`!=`、`>`、`>=`、`<`、`<=`、`~`、`!~`）、分组和聚合（`count`、`sum/avg/min/max/count:col`、`count_distinct:col`）参数查询；`--select` 支持 `!排除` 与 `*`/`?` 通配；`--also` 将额外数据挂载为 `data_2`、`data_3` 以跨文件 JOIN（需配合 `--sql`；次级 SQLite 源必须只含一张表/视图）；`--delimiter` 覆盖 CSV/TSV 分隔符；`--table` 仅适用于 SQLite 输入（文件输入的表名固定为 `data`）；可选 `--engine auto|sqlite|duckdb` |
