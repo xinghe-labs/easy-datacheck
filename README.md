@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 An offline Agent Skill for profiling local data, validating rows against rules, detecting PII, running read-only SQL, streaming samples, comparing datasets (including PSI drift), and grouping multiline error logs. Python >= 3.9; zero third-party runtime or test dependencies.
 
-Agent instructions: [SKILL.md](SKILL.md). Full command reference: [COMMANDS.md](references/COMMANDS.md); error codes and exit codes: [ERRORS.md](references/ERRORS.md). Part of the [easy-skills ecosystem](https://github.com/xinghe-labs/easy-skills-hub).
+Agent instructions: [SKILL.md](SKILL.md). Full command reference: [COMMANDS.md](references/COMMANDS.md); error codes and exit codes: [ERRORS.md](references/ERRORS.md). Part of the easy-skills ecosystem.
 
 ## Install the Skill
 

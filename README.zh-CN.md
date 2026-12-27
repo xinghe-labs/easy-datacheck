@@ -4,7 +4,7 @@
 
 离线分析本地数据的 Agent Skill：数据画像、规则校验、PII 检测、只读 SQL 查询、流式抽样、数据集对比（含 PSI 分布漂移）、多行错误堆栈聚类。要求 Python >= 3.9，运行和测试都只使用 Python 标准库，无第三方依赖。
 
-Agent 使用说明见 [SKILL.md](SKILL.md)，完整参数与结果语义见 [COMMANDS.md](references/COMMANDS.md)，错误码与退出码见 [ERRORS.md](references/ERRORS.md)。本技能属于 [easy-skills 生态](https://github.com/xinghe-labs/easy-skills-hub)。
+Agent 使用说明见 [SKILL.md](SKILL.md)，完整参数与结果语义见 [COMMANDS.md](references/COMMANDS.md)，错误码与退出码见 [ERRORS.md](references/ERRORS.md)。本技能属于 easy-skills 生态。
 
 ## 直接使用
 
