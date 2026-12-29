@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.5 (2026-12-29)
+
+### Added
+
+- `.github/workflows/release.yml` automates publishing: pushing a `v*` tag verifies that the tag matches `pyproject.toml`, builds the wheel and source distribution, runs `tests/release_smoke.py` on the built files, writes `SHA256SUMS.txt`, and creates the GitHub Release with all three assets attached.
+
 ## v0.2.4 (2026-12-22)
 
 ### Fixed
